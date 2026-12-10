@@ -1,0 +1,669 @@
+{
+  "_README": [
+    "This is the control file. Everything the program knows about your molecule is",
+    "here, and nothing is hard-coded anywhere else. Edit this file and re-run; you",
+    "do not need to touch any Python.",
+    "",
+    "Keys beginning with an underscore are notes for you and are ignored by the",
+    "program, so you can add your own.",
+    "",
+    "THE FIVE THINGS YOU MIGHT WANT TO CHANGE:",
+    "",
+    "1. anchors        The three atoms the linker must deliver to a target point.",
+    "                  Give them as atom NAMES from the PDB. They must all lie in",
+    "                  the same rigid piece of the molecule, and none may sit on a",
+    "                  rotatable bond axis. If you break either rule the program",
+    "                  refuses and prints the atom names that would work.",
+    "                  Spread them out: a wider triangle pins the warhead",
+    "                  orientation more tightly.",
+    "",
+    "2. rotatable_bonds  The torsions the search is allowed to turn, as pairs of",
+    "                  0-based indices into atom_names. Delete a pair to freeze",
+    "                  that bond, add one to free it. Order matters only in that",
+    "                  the second atom of each pair must be the one nearer the",
+    "                  anchors. Bonds in rings are never valid here.",
+    "",
+    "3. rmsd_tolerance  How close the three anchors must come to their targets",
+    "                  before the closure counts as successful, in angstrom.",
+    "                  0.5 is the value used in the paper. Tighten it if you care",
+    "                  about the precision of the attached protein's pose.",
+    "",
+    "4. max_iterations  Give up after this many sweeps through the bond list.",
+    "",
+    "5. proteins       The target protein and the E3 ligase. 'fixed' holds the",
+    "                  root end of the linker and never moves. 'mobile' holds the",
+    "                  anchor end and is the one given a rigid-body move. Change",
+    "                  'chains' to use a different copy in the asymmetric unit, or",
+    "                  point 'pdb' at your own file.",
+    "",
+    "WHAT YOU SHOULD NOT EDIT BY HAND: atom_names, bonds and source. They are read",
+    "from the PDB and must stay consistent with each other. To change the molecule,",
+    "re-run make-spec on the new structure instead."
+  ],
+  "name": "759 from 5t35.pdb chain D",
+  "_source_comment": "which residue of which PDB the coordinates come from",
+  "source": {
+    "pdb": "../data/5t35.pdb",
+    "chain": "D",
+    "resname": "759",
+    "resseq": 301,
+    "altloc": null,
+    "include_hydrogens": false
+  },
+  "_atom_names_comment": "read from the PDB; index into this list is what bonds and rotatable_bonds refer to",
+  "atom_names": [
+    "CAA",
+    "CBZ",
+    "NBI",
+    "CAV",
+    "SBR",
+    "CCH",
+    "CCF",
+    "CAU",
+    "CAQ",
+    "CAT",
+    "CAP",
+    "CCA",
+    "CBC",
+    "NBM",
+    "C",
+    "O",
+    "CA",
+    "CB",
+    "CG",
+    "OD1",
+    "CD2",
+    "N",
+    "CBW",
+    "OAK",
+    "CCN",
+    "CCQ",
+    "CAF",
+    "CAG",
+    "CAE",
+    "NBN",
+    "CBT",
+    "OAH",
+    "CBD",
+    "OBQ",
+    "CBB",
+    "CBA",
+    "OBP",
+    "CAZ",
+    "CAY",
+    "OBO",
+    "CAX",
+    "CAW",
+    "NBL",
+    "CBU",
+    "OAI",
+    "CBE",
+    "CCL",
+    "NBH",
+    "CCG",
+    "NBK",
+    "NBJ",
+    "CCB",
+    "CAB",
+    "NCP",
+    "CCJ",
+    "SBS",
+    "CCC",
+    "CAC",
+    "CCD",
+    "CAD",
+    "CCI",
+    "CBX",
+    "CCE",
+    "CAR",
+    "CAN",
+    "CBY",
+    "CL1",
+    "CAO",
+    "CAS"
+  ],
+  "elements": [
+    "C",
+    "C",
+    "N",
+    "C",
+    "S",
+    "C",
+    "C",
+    "C",
+    "C",
+    "C",
+    "C",
+    "C",
+    "C",
+    "N",
+    "C",
+    "O",
+    "C",
+    "C",
+    "C",
+    "O",
+    "C",
+    "N",
+    "C",
+    "O",
+    "C",
+    "C",
+    "C",
+    "C",
+    "C",
+    "N",
+    "C",
+    "O",
+    "C",
+    "O",
+    "C",
+    "C",
+    "O",
+    "C",
+    "C",
+    "O",
+    "C",
+    "C",
+    "N",
+    "C",
+    "O",
+    "C",
+    "C",
+    "N",
+    "C",
+    "N",
+    "N",
+    "C",
+    "C",
+    "N",
+    "C",
+    "S",
+    "C",
+    "C",
+    "C",
+    "C",
+    "C",
+    "C",
+    "C",
+    "C",
+    "C",
+    "C",
+    "CL",
+    "C",
+    "C"
+  ],
+  "_bonds_comment": "connectivity inferred from covalent radii, as 0-based index pairs",
+  "bonds": [
+    [
+      0,
+      1
+    ],
+    [
+      1,
+      2
+    ],
+    [
+      1,
+      5
+    ],
+    [
+      2,
+      3
+    ],
+    [
+      3,
+      4
+    ],
+    [
+      4,
+      5
+    ],
+    [
+      5,
+      6
+    ],
+    [
+      6,
+      7
+    ],
+    [
+      6,
+      9
+    ],
+    [
+      7,
+      8
+    ],
+    [
+      8,
+      11
+    ],
+    [
+      9,
+      10
+    ],
+    [
+      10,
+      11
+    ],
+    [
+      11,
+      12
+    ],
+    [
+      12,
+      13
+    ],
+    [
+      13,
+      14
+    ],
+    [
+      14,
+      15
+    ],
+    [
+      14,
+      16
+    ],
+    [
+      16,
+      17
+    ],
+    [
+      16,
+      21
+    ],
+    [
+      17,
+      18
+    ],
+    [
+      18,
+      19
+    ],
+    [
+      18,
+      20
+    ],
+    [
+      20,
+      21
+    ],
+    [
+      21,
+      22
+    ],
+    [
+      22,
+      23
+    ],
+    [
+      22,
+      24
+    ],
+    [
+      24,
+      25
+    ],
+    [
+      24,
+      29
+    ],
+    [
+      25,
+      26
+    ],
+    [
+      25,
+      27
+    ],
+    [
+      25,
+      28
+    ],
+    [
+      29,
+      30
+    ],
+    [
+      30,
+      31
+    ],
+    [
+      30,
+      32
+    ],
+    [
+      32,
+      33
+    ],
+    [
+      33,
+      34
+    ],
+    [
+      34,
+      35
+    ],
+    [
+      35,
+      36
+    ],
+    [
+      36,
+      37
+    ],
+    [
+      37,
+      38
+    ],
+    [
+      38,
+      39
+    ],
+    [
+      39,
+      40
+    ],
+    [
+      40,
+      41
+    ],
+    [
+      41,
+      42
+    ],
+    [
+      42,
+      43
+    ],
+    [
+      43,
+      44
+    ],
+    [
+      43,
+      45
+    ],
+    [
+      45,
+      46
+    ],
+    [
+      46,
+      47
+    ],
+    [
+      46,
+      48
+    ],
+    [
+      47,
+      61
+    ],
+    [
+      48,
+      49
+    ],
+    [
+      48,
+      53
+    ],
+    [
+      49,
+      50
+    ],
+    [
+      50,
+      51
+    ],
+    [
+      51,
+      52
+    ],
+    [
+      51,
+      53
+    ],
+    [
+      53,
+      54
+    ],
+    [
+      54,
+      55
+    ],
+    [
+      54,
+      60
+    ],
+    [
+      55,
+      56
+    ],
+    [
+      56,
+      57
+    ],
+    [
+      56,
+      58
+    ],
+    [
+      58,
+      59
+    ],
+    [
+      58,
+      60
+    ],
+    [
+      60,
+      61
+    ],
+    [
+      61,
+      62
+    ],
+    [
+      62,
+      63
+    ],
+    [
+      62,
+      68
+    ],
+    [
+      63,
+      64
+    ],
+    [
+      64,
+      65
+    ],
+    [
+      65,
+      66
+    ],
+    [
+      65,
+      67
+    ],
+    [
+      67,
+      68
+    ]
+  ],
+  "_rotatable_comment": "EDIT ME: the torsions the search may turn. Second atom of each pair is the one nearer the anchors.",
+  "rotatable_bonds": [
+    [
+      12,
+      13
+    ],
+    [
+      22,
+      24
+    ],
+    [
+      24,
+      29
+    ],
+    [
+      30,
+      32
+    ],
+    [
+      32,
+      33
+    ],
+    [
+      33,
+      34
+    ],
+    [
+      34,
+      35
+    ],
+    [
+      35,
+      36
+    ],
+    [
+      36,
+      37
+    ],
+    [
+      37,
+      38
+    ],
+    [
+      38,
+      39
+    ],
+    [
+      39,
+      40
+    ],
+    [
+      40,
+      41
+    ],
+    [
+      41,
+      42
+    ],
+    [
+      43,
+      45
+    ],
+    [
+      45,
+      46
+    ]
+  ],
+  "_anchors_comment": "EDIT ME: three atom names, mutually rigid, well spread apart",
+  "anchors": [
+    "CAB",
+    "CL1",
+    "NBJ"
+  ],
+  "_tolerance_comment": "EDIT ME: closure succeeds when the anchor RMSD reaches this, in angstrom",
+  "rmsd_tolerance": 0.5,
+  "max_iterations": 10000,
+  "_proteins_comment": "EDIT ME: fixed holds the root end, mobile holds the anchor end and gets the rigid-body move",
+  "proteins": {
+    "_comment": "fixed = the protein holding the root end of the linker; mobile = the protein holding the anchor end, which is given the rigid-body move. Edit chains to use a different copy in the asymmetric unit.",
+    "fixed": {
+      "pdb": "../data/5t35.pdb",
+      "chains": [
+        "B",
+        "C",
+        "D"
+      ],
+      "name": "VHL-ElonginB-ElonginC (E3 ligase)"
+    },
+    "mobile": {
+      "pdb": "../data/5t35.pdb",
+      "chains": [
+        "A"
+      ],
+      "name": "BRD4 bromodomain (target)"
+    }
+  },
+  "_provenance": {
+    "anchors": "chosen by the user on the command line",
+    "connectivity": "inferred from covalent radii, tolerance 0.45 A",
+    "rotatable_bonds": "16 free single bonds on the path from the root fragment to the anchor fragment",
+    "root_atom": "CBC",
+    "held_fixed": {
+      "ring_bonds": 37,
+      "short_for_single_bond": [
+        [
+          [
+            5,
+            6
+          ],
+          1.352
+        ],
+        [
+          [
+            11,
+            12
+          ],
+          1.393
+        ],
+        [
+          [
+            13,
+            14
+          ],
+          1.356
+        ],
+        [
+          [
+            14,
+            16
+          ],
+          1.425
+        ],
+        [
+          [
+            21,
+            22
+          ],
+          1.348
+        ],
+        [
+          [
+            29,
+            30
+          ],
+          1.337
+        ],
+        [
+          [
+            42,
+            43
+          ],
+          1.369
+        ],
+        [
+          [
+            61,
+            62
+          ],
+          1.394
+        ]
+      ],
+      "off_path_torsions": [
+        [
+          24,
+          25
+        ]
+      ]
+    },
+    "edit_me": "every list above is user input; edit this file and re-run"
+  }
+}
