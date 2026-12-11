@@ -22,7 +22,7 @@ $$S(\alpha) = \sum_i \vert{}F_i - M_i(\alpha)\vert{}^2 = \text{const} - 2 \sum_i
 
 Minimizing $S(\alpha)$ is equivalent to maximizing $b \cos\alpha + c \sin\alpha$, where:
 
-$$b = \sum_i R_i (p_i \cdot r_i), \quad c = \sum_i R_i (p_i \cdot s_i), \quad \alpha^* = \operatorname{atan2}(c, b)$$
+$$b = \sum_i R_i (p_i \cdot r_i), \quad c = \sum_i R_i (p_i \cdot s_i), \quad \alpha^* = \mathrm{atan2}(c, b)$$
 
 The lever-arm factor $R_i$ is essential. Each anchor's contribution to $S$ scales with its perpendicular distance from the rotation axis, meaning an anchor 5 Å away carries more weight than one 0.3 Å away. Omitting $R_i$ solves for the angle that best aligns three *directions* rather than three *positions*. Two unit tests verify this behavior:
 * `test_lever_arm_weighting_is_required` constructs a geometry where the unweighted angle yields a strictly worse sum of squares.
