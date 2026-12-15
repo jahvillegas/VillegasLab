@@ -1,0 +1,11 @@
+# Virtual environments
+.venv/
+
+# Python caches
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Run results: keep the directory and its README, ignore everything else
+output/*
+!output/README.txt
