@@ -294,3 +294,810 @@ result           REFUSED (stalled) after 107 passes, 1712 bond rotations
 * `src/ccd_linker.py`: Core CCD solver, reach bounds, and PDB output routines.
 * `src/linker_spec.py`: Shared bond perception and linker-path analysis (consolidated from `scripts/propose_spec.py` and `scripts/curate_spec.py`).
 * `tests/`: Automated suite of 38 `pytest` unit and integration tests.
+
+
+# Part 5 — the energy function
+
+Layers one and two answer whether the linker can span an arrangement of the two
+proteins. That is geometry, and it says nothing about whether the arrangement is
+any good. This part adds the energy, which is what the Monte Carlo layer will
+sample against.
+
+## 22. What the paper actually specifies
+
+The source is Villegas, Vaid, Johnson and Moore, *Computational and Structural
+Biotechnology Journal* 21 (2023) 1885 to 1892, section 2.3. Read closely, the
+energy is far smaller than a force field:
+
+| item | the paper's value |
+|---|---|
+| terms | van der Waals, electrostatic, dihedral. Nothing else |
+| parameters | CHARMM22, PROTAC from the CGenFF web server |
+| dielectric | distance dependent, epsilon = r |
+| protein internal energy | ignored entirely |
+| nonbonded cutoff | 8 Angstrom |
+| cap per pairwise term | 1000 kcal/mol |
+| cap on PROTAC conformational energy | 30 kcal/mol |
+| ensemble score | Boltzmann weighted mean over 100 conformers, beta = 0.5 |
+| optimisation | IPOPT |
+
+Section 2.4 then filters to complexes below minus 100 kcal/mol and rescores with
+a C-beta density solvation potential and with DFIRE.
+
+Two things the paper does not state, which are therefore options in the code with
+CHARMM's convention as the default and both recorded in `assumptions`:
+
+1. Which intramolecular PROTAC pairs are excluded. CHARMM excludes 1-2 and 1-3
+   neighbours and gives 1-4 pairs their own parameters, and that is the default.
+2. Whether the 1000 kcal/mol cap applies to each pairwise term separately or to
+   the sum for a pair. "all pairwise energy terms" reads as the former.
+
+One dimensional oddity worth raising: beta carries units of inverse energy, so
+"beta set to 0.5 kcal/mol" cannot be read literally. The value is used exactly as
+written and is a command-line option.
+
+## 23. Why this is not a job for a stock force field engine
+
+The energy was built twice, in numpy and on OpenMM, because the choice of library
+was an open question. Both are faithful, which the agreement below demonstrates,
+but the paper's function is awkward for OpenMM in three specific ways:
+
+- `epsilon = r` is not a dielectric option in any standard force. It has to be
+  written out longhand in a `CustomNonbondedForce` expression.
+- The per pair cap has no equivalent in any standard force. It goes inside the
+  pair energy as `max(-cap, min(cap, ...))`.
+- Dropping the protein internal energy would otherwise need an exclusion for
+  every pair inside each protein, millions of them. `addInteractionGroup` avoids
+  that by never enumerating those pairs.
+
+A fourth point only showed up on measurement. OpenMM's CPU platform refuses a
+System whose `CustomNonbondedForce` objects carry different exclusion lists, with
+"All Forces must have identical exclusions". Adding the PROTAC's exclusions to
+the intermolecular force as well fixes it and changes no energy, since that
+force's interaction groups never pair two ligand atoms. Without that, only the
+Reference platform is available, which is five times slower again.
+
+## 24. The two engines agree
+
+Checked on the real 5T35 complex, over random rigid-body poses and linker
+conformations:
+
+| engine | worst relative disagreement with numpy | one energy call |
+|---|---|---|
+| numpy | reference implementation | 1.97 ms |
+| OpenMM, Reference platform | 2.5e-14 | 304 ms |
+| OpenMM, CPU platform | 2.2e-06 | 60 ms |
+
+Machine precision on the Reference platform is the useful result: it means the
+two implementations compute the same function, so the numbers below are not an
+artefact of either. The CPU platform's 2.2e-06 is its single precision
+arithmetic, not a disagreement about the physics.
+
+## 25. Speed, and what it implies for layer three
+
+Measured on 5T35 at all-atom size, 7359 particles:
+
+| what | cost |
+|---|---|
+| numpy, complete energy | 1.97 ms |
+| numpy, protein pair term alone | 0.83 ms |
+| numpy, linker-dependent terms alone | 1.06 ms |
+| OpenMM CPU, complete energy | 60 ms |
+| OpenMM Reference, complete energy | 304 ms |
+
+The protein to protein term depends only on the rigid-body transform, not on
+which linker conformer is being scored, so one Monte Carlo step evaluates it once
+and reuses it across all 100 conformers. `protein_protein` and `ligand_terms` are
+separate entry points for exactly that reason. Projecting a 4000 step annealing
+run at 100 conformers per step:
+
+| engine | per step | per run |
+|---|---|---|
+| numpy, protein term reused | 107 ms | 7 minutes |
+| OpenMM CPU | 6.0 s | 6.7 hours |
+| OpenMM Reference | 30 s | 34 hours |
+
+The paper aggregated ten runs per landscape. At seven minutes a run that is about
+an hour; on OpenMM it is two to fourteen days. The recommendation is therefore
+numpy for the energy, with OpenMM kept in the package as the independent check
+that validates it.
+
+## 26. Parameters are loaded once, which was the requirement
+
+The whole point of this layer was that no structure is rebuilt per score.
+Measured on 5T35:
+
+```
+one-time setup (read files, protonate, assign, build trees):  35.83 s
+scoring 100 conformers after that:                             0.12 s
+per conformer:                                                  1.2 ms
+ratio:                                                         290x
+```
+
+Scoring the same complex twice returns bit-identical numbers. Most of the 35.8
+seconds is OpenMM protonating the two proteins, which a supplied CHARMM PSF
+removes entirely.
+
+## 27. Preparing a crystal structure for an all-atom force field
+
+CHARMM22 is all-atom and layers one and two are heavy-atom only, so this is not a
+formality. Four separate problems came up on 5T35, each of which silently
+produces a wrong energy rather than an error:
+
+- **Ten residues have missing heavy atoms**, all disordered surface side chains
+  (four Lys, three Arg, two Asp, one Met). The paper built these in Maestro.
+  `prepare.complete_side_chains` builds acyclic side chains in an extended
+  rotamer from ideal geometry and records every atom it added. Rings are refused
+  rather than guessed. 44 atoms were built across the two bodies of 5T35.
+- **Chains end without OXT, and break internally.** A C-terminal residue with a
+  bare carbonyl is indistinguishable from a residue whose neighbour is simply
+  absent from the file, so no force field can apply a terminal patch. Chain
+  segments are detected by a C to N distance above 2 Angstrom, OXT is added at
+  each end, and the written file separates segments with TER. The fixed body of
+  5T35 has four segments, not three chains.
+- **PDB and CHARMM disagree on names.** HIS against HSD, HSE and HSP; isoleucine
+  CD1 against CD.
+- **A five column residue field is not a number.** Columns 23 to 27 hold a four
+  character sequence number and a one character insertion code. Re-justifying a
+  stripped `"47"` into five columns turns it into residue 4 with insertion code
+  7, which parses cleanly everywhere and is a different residue. The raw slice is
+  now kept and written back verbatim, and a test pins it.
+
+After preparation, both bodies come out with exactly integer net charge, minus 5
+for VHL with Elongin B and Elongin C and 0 for the BRD4 bromodomain, and no
+observed heavy atom moves by more than 5e-4 Angstrom, which is PDB coordinate
+rounding.
+
+**OpenMM's hydrogen placement is not reproducible, and that had to be fixed
+rather than noted.** `Modeller.addHydrogens` optimises the positions of
+rotatable hydrogens with a random search and does not seed it. Three separate
+runs on the BRD4 bromodomain of 5T35 placed the hydrogens about 0.1 Angstrom
+apart, which moved the protein to protein electrostatic term by several kcal/mol:
+minus 110.2, minus 113.2 and minus 118.4 across runs of the same input. An energy
+that changes between runs is worse than a slow one, so `prepare.prepare_protein`
+protonates once and caches the result, keyed on the hash of the source file, the
+chains and the force field. Every later number refers to the run that wrote the
+cache. Three runs now agree exactly, and the repeat cost falls from 39 seconds to
+1.1 seconds as a side effect. `refresh=True` or deleting `data/.prepared`
+protonates again.
+
+A second detail about OpenMM worth recording: it does not store CHARMM's
+Lennard-Jones per atom. It carries one `type` index per particle and a pair of tabulated
+functions, so the energy reads `acoef(type1,type2)/r^12 - bcoef(type1,type2)/r^6`.
+The per particle sigma and epsilon on the plain `NonbondedForce` are placeholders,
+zero and one nanometre. Reading those gives a force field with no van der Waals at
+all, and no error. The diagonal of the tables inverts to `eps = B^2/4A` and
+`Rmin = (2A/B)^(1/6)`, which is what `prepare.charmm_lj_from_system` does.
+
+## 28. Measured on 5T35, crystal pose
+
+The protein to protein term is a real number, from charmm36 protein parameters:
+
+```
+protein-protein      vdW  -20.609     electrostatic  -110.222   kcal/mol
+```
+
+Minus 131 kcal/mol in total, which sits in the range the paper's own minus 100
+kcal/mol rescoring cutoff implies. 13201 pairs fall inside the 8 Angstrom cutoff
+and none hits the 1000 kcal/mol cap at the crystal pose.
+
+### Does the protein force field choice matter here? Measured: barely.
+
+The paper used CHARMM22. The current toppar release ships CHARMM36m instead, and
+CGenFF v5.0 alongside a v4.6 set kept for back compatibility. That raises an
+obvious question, and because the paper discards the protein internal energy the
+answer is measurable rather than a matter of judgement.
+
+Only two things survive into this energy for a protein atom: its partial charge
+and its Lennard-Jones pair. The charges are **identical** between CHARMM22 and
+CHARMM36 for protein, which was checked residue by residue against the templates.
+Of twelve CHARMM22 Lennard-Jones types checked, ten match charmm36 exactly and
+two do not: CT1, the aliphatic CH carbon that every residue has at CA, and HB1,
+the backbone HA. Setting those two back to CHARMM22 values across the 523 CT1 and
+434 HB1 atoms of the 5T35 complex:
+
+| protein parameters | vdW | electrostatic | sum |
+|---|---|---|---|
+| charmm36 as shipped | -20.476 | -113.236 | **-133.711** |
+| CT1 and HB1 at CHARMM22 values | -20.196 | -113.236 | **-133.432** |
+
+A difference of 0.28 kcal/mol, 0.21% of the term, and zero in the electrostatics
+as expected. CT1 is a buried aliphatic carbon that rarely sits at a
+protein-protein interface, so changing its radius by 14% moves almost nothing.
+
+The practical consequence is that `toppar_c32b1.tar.gz` is not needed. The
+February 2026 release is sufficient, and the protein force field is not a
+decision worth spending a download on for this particular energy function. It
+would matter a great deal for anything that kept the protein internal energy,
+which this does not.
+
+### CGenFF versions do not mix
+
+Atom types change between CGenFF releases, so a stream file written by the v5.0
+program and the v4.6 parameter file do not describe the same force field. Nothing
+fails loudly if they are mixed: types that exist in both are found and the rest
+raise as missing, which looks like an entirely different problem.
+`charmm_params.cgenff_version` reads the version out of the header of either file
+and `ligand_from_str` refuses a mismatch with the names of the two files and the
+versions each declares. The February 2026 release ships both,
+`par_all36_cgenff.prm` for v5.0 and `par_all36_cgenff_v4.6.prm` for v4.6, so
+matching them is a matter of reading the stream file's first line.
+
+The protein to ligand and PROTAC internal terms are **not** reported here. They
+need CGenFF parameters, which require an academic account on the CGenFF server.
+A labelled fixture, `tests/fixtures/mz1_TESTONLY_not_real_parameters.str`,
+exercises the code path and is not a source of any number.
+
+## 29. What the solvation term needs
+
+The paper's own conclusion is the reason this matters:
+
+> although energies obtained from all-atom forcefield potentials are unable to
+> identify native-like structures on the landscape, empirical potentials can
+> consistently identify native-like regions as local minima
+
+So the CHARMM energy alone is not expected to rank poses, and a layer that
+computes only section 2.3 will look broken while behaving exactly as published.
+
+`solvation.py` implements the geometry of section 2.4: one C-beta site per
+residue, a virtual C-beta built from the backbone for glycine, and neighbour
+counts within a radius. On the BRD4 bromodomain of 5T35 the burial runs from 7 to
+24 neighbours within 10 Angstrom, median 13, and 14 residues gain burial from the
+partner. Turning those counts into an energy is a lookup of residue type against
+burial bin, and that table comes from the empirical potential the paper cites.
+Without it `EnvironmentPotential.score` raises rather than returning a number. A
+fabricated table would produce a plausible landscape that means nothing, which is
+the one outcome worth avoiding.
+
+## 30. Still outstanding
+
+| what | why it is needed | who |
+|---|---|---|
+| CGenFF `.str` for each of the six PROTACs | no ligand parameters, so no protein to ligand or PROTAC internal energy | academic account at cgenff.silcsbio.com |
+| `toppar_c36_feb26.tgz` | the matching `par_all36_cgenff.prm` or `par_all36_cgenff_v4.6.prm`, where the standard ligand parameters live | mackerell.umaryland.edu |
+| the C-beta burial energy table | section 2.4 rescoring, which is what actually ranks poses | the empirical potential cited at that point |
+| a CHARMM PSF per structure, optional | removes protonation, the hydrogen placement problem and every naming problem | CHARMM-GUI PDB Reader |
+
+`toppar_c32b1.tar.gz`, the CHARMM22 archive, was on this list and has been
+removed: the measurement above shows it would change the protein term by 0.21%.
+
+## 31. Reproducing part 5
+
+```
+python protac_ccd.py selftest --spec specs/synthetic_8joint.json
+python protac_ccd.py score --spec specs/mz1_complex.json \
+    --cgenff <your>.str --engine both
+python protac_ccd.py score --spec specs/mz1_complex.json \
+    --cgenff <your>.str --conformers output/mz1_conformations.pdb --beta 0.5
+python -m pytest tests -q
+```
+
+`selftest` gained four checks that need no PDB and no downloaded parameters: the
+Lennard-Jones minimum against its exact value, the 1/r^2 Coulomb form, score
+reproducibility, and agreement between the two engines. The suite is 83 tests,
+two of which skip until `score` has been run once and populated the prepared
+cache they check.
+
+New modules, all under `src/`:
+
+| file | holds |
+|---|---|
+| `charmm_params.py` | readers for CHARMM rtf, prm, PSF, CGenFF str and OpenMM ffxml |
+| `prepare.py` | side chain completion, terminal capping, protonation, parameter extraction |
+| `energy.py` | the paper's energy in numpy, with the Boltzmann ensemble average |
+| `energy_openmm.py` | the same function through `CustomNonbondedForce` |
+| `scoring.py` | assembles a scorable complex from a spec and reports every approximation |
+| `solvation.py` | C-beta burial geometry for section 2.4 |
+
+
+# Part 6 — the real parameters, and what arrived with them
+
+Part 5 was built against a labelled fixture because the CGenFF parameters needed
+an academic account. The real files are now in: six stream files from the CGenFF
+program and `toppar_c36_feb26.tgz`. Four things turned up that the fixture could
+not have shown.
+
+## 32. The CGenFF program is version 4.0, and v5.0 parameters are the right pair
+
+Every stream file declares `CGenFF program version 4.0`, older than either
+parameter set the February 2026 release ships. Which to pair it with is an
+empirical question, not a judgement, so it was measured. Atom type coverage and
+dihedral coverage, over all six ligands:
+
+| ligand | atoms | types | LJ types missing, v5.0 | missing, v4.6 | dihedrals | unmatched v5.0 | unmatched v4.6 |
+|---|---|---|---|---|---|---|---|
+| 759 | 130 | 30 | 0 | 0 | 336 | **0** | 32 |
+| RN6 | 105 | 26 | 0 | 0 | 287 | **0** | 47 |
+| FX8 | 125 | 31 | 0 | 0 | 343 | **0** | 30 |
+| RN3 | 108 | 28 | 0 | 0 | 290 | **0** | 50 |
+| TKY | 164 | 29 | 0 | 0 | 440 | **0** | 57 |
+| WEP | 144 | 37 | 0 | 0 | 405 | **0** | 25 |
+
+Every atom type resolves in both. The dihedrals decide it: `par_all36_cgenff.prm`
+covers all of them and `par_all36_cgenff_v4.6.prm` leaves 25 to 57 per ligand
+unparameterised, which would silently zero those torsions. So v5.0 is the pairing,
+despite the version numbers not matching. The version check in
+`charmm_params.py` was therefore softened from an error to a recorded note: the
+string is weak evidence and coverage is the real test, which does raise.
+
+## 33. The penalties are high, and they belong in any write-up
+
+CGenFF reports how far it had to extrapolate. Its own guidance is that above 50
+validation is recommended and above 100 extensive validation is required.
+
+| ligand | parameter penalty | charge penalty |
+|---|---|---|
+| 759 (MZ1) | **130.0** | 53.0 |
+| RN6 | **130.0** | 53.0 |
+| RN3 | **130.0** | 53.0 |
+| FX8 | 72.5 | 34.3 |
+| WEP | 52.0 | 43.1 |
+| TKY | 39.0 | 44.3 |
+
+Three of the six are over 100 on parameters and five of six are over 50 on
+charges. These are not clean parameters, and the published energies for these
+systems rest on the same kind of extrapolation. Every penalty is printed by
+`score` as an APPROXIMATION line rather than buried.
+
+## 34. CGenFF adds a halogen lone pair, which is easy to lose
+
+The three chlorinated ligands came back with one atom more than went in: `LP1`,
+type `LPH`, a massless site placed by
+
+```
+LONEPAIR COLI LP1  CL1  CBY  DIST 1.6400 SCAL 0.0
+```
+
+This is the halogen sigma hole, the positive patch opposite the carbon that makes
+chlorine a weak electrophile. It carries +0.050 e and, having `eps` and `Rmin/2`
+of exactly zero, contributes only electrostatics. Two ways to get it wrong:
+dropping it leaves the ligand at -0.050 e instead of neutral, and keeping it
+without the exclusion gives a spurious contact with its own host chlorine 1.64 A
+away. Both are handled. The site is recomputed from its hosts on every
+evaluation, and a synthetic bond puts it in the exclusion list without letting it
+generate dihedrals, which is why `LigandBody` carries `bonds` and
+`exclusion_bonds` separately.
+
+## 35. Ligand hydrogens have to be built, and they move
+
+The crystal has no ligand hydrogens and the spec of layers one and two is
+heavy-atom only. CGenFF's topology has all of them with a charge each, so they
+cannot be left out. `prepare.add_ligand_hydrogens` places them by completing the
+parent's coordination at standard bond lengths, reading the geometry from the
+stream file's own connectivity. For MZ1 that is 60 hydrogens onto 69 heavy atoms,
+and the result is a neutral molecule to four decimal places.
+
+They are rebuilt on every evaluation rather than stored, because a torsion
+rotation moves their parents. For a terminal hydrogen that is exact and not an
+approximation: the parent's heavy neighbours fix the position completely.
+`LigandBody.to_all_atom` accepts heavy-atom, hydrogen-complete or fully expanded
+coordinates, so every caller upstream can keep working in heavy atoms.
+
+## 36. MZ1 on 5T35, with real parameters throughout
+
+| term | vdW | electrostatic |
+|---|---|---|
+| protein to protein | -20.476 | -113.236 |
+| protein to ligand | -75.811 | -5.190 |
+| ligand internal | 117.165 | 34.934 |
+| ligand dihedral | | 71.329 |
+
+Intermolecular **-214.712 kcal/mol**, PROTAC conformational energy 223.429 raw
+and 30.000 after the cap, total **-184.712 kcal/mol** over 19929 pairs with none
+hitting the per pair cap. The two engines agree to **1.1e-15 relative** on this,
+with real parameters rather than a fixture.
+
+**The conformational term is pinned at its cap, and that is a problem to raise.**
+223 kcal/mol against a 30 kcal/mol ceiling means the term carries no information:
+it would be the same constant at every Monte Carlo step and could be deleted
+without changing a single acceptance. The cause is that the paper minimised its
+input in Maestro with heavy atoms constrained to within 0.3 Angstrom, and this
+crystal geometry with geometrically built hydrogens is not minimised. Without
+that minimisation step the PROTAC conformational energy is not doing the job the
+paper gave it.
+
+## 37. Correction to section 28: five types differ, not two, and by 0.3%
+
+Section 28 reported a 0.21% difference between CHARMM22 and CHARMM36 protein
+parameters, from a reference set written from memory. With the real
+`par_all22_prot.prm` in hand, that reference was eight of twelve values right,
+and the comparison is withdrawn. Two specific errors: CT2 and CT3 were wrong, and
+HB1 does not exist in CHARMM22 at all, so "HB1 differs" was meaningless.
+
+Measured properly, by comparing the two files directly, **five** Lennard-Jones
+types differ:
+
+| type | CHARMM22 eps | Rmin/2 | CHARMM36 eps | Rmin/2 |
+|---|---|---|---|---|
+| CT1 | 0.0200 | 2.2750 | 0.0320 | 2.0000 |
+| CT2 | 0.0550 | 2.1750 | 0.0560 | 2.0100 |
+| CT3 | 0.0800 | 2.0600 | 0.0780 | 2.0400 |
+| CPT | 0.0900 | 1.8000 | 0.0990 | 1.8600 |
+| CY | 0.0700 | 1.9924 | 0.0730 | 1.9900 |
+
+Swapping those five across the 1341 affected atoms of the 5T35 complex, 18.4% of
+it, with every charge held identical, moves the protein pair term from -133.711
+to -133.283 kcal/mol. **A difference of 0.43 kcal/mol, 0.32% of the term**, and
+2.1% of its van der Waals part. The charges are identical between the two force
+fields, so the electrostatics do not move at all.
+
+The conclusion of section 28 survives with a corrected number: for an energy that
+discards protein internal terms, the protein force field version is worth a
+fraction of a percent. An attempt to run the swap through the residue topology
+instead produced a net charge of -1.525 e where -5 was required, because the two
+force fields name hydrogens differently (CHARMM36's HB3 against CHARMM22's HB1,
+and H against HN); that route needs a naming map and was abandoned in favour of
+the direct type comparison above.
+
+
+# Part 7 — does it generalise?
+
+Part 6 scored one system. The question that matters for the larger project is
+whether anything in the energy layer is specific to 5T35. Tested by building two
+further systems from nothing but their PDB entry and their CGenFF file.
+
+## 38. What generalised without changes
+
+**Chain assignment.** `attach` was given both possible assignments for each
+structure and refused the wrong one both times, on the geometric test that the
+protein bonded to the root end cannot be the one that moves:
+
+| structure | fixed | mobile | verdict |
+|---|---|---|---|
+| 6BOY | A,C | B | refused, "the two proteins look swapped" |
+| 6BOY | B | A,C | accepted |
+| 6W8I | A | D | accepted |
+| 6W8I | D | A | refused |
+
+**Ligand handling.** Every one of the six CGenFF files resolved completely:
+every atom type found, every proper dihedral parameterised, net charge zero to
+four decimal places, hydrogens built, halogen lone pairs placed where present.
+
+| ligand | heavy | H built | lone pairs | dihedrals matched | unmatched |
+|---|---|---|---|---|---|
+| 759 | 69 | 60 | 1 | 416 | 0 |
+| RN6 | 59 | 45 | 1 | 355 | 0 |
+| TKY | 85 | 79 | 0 | 529 | 0 |
+
+**Anchor validation.** A first guess at RN6's anchors was refused for a 1.05
+Angstrom squared triangle, which is the check working rather than failing. The
+largest rigid fragment of RN6 admits a 14.85 Angstrom squared triangle, found by
+maximising the area over the fragment, and that spec built cleanly.
+
+## 39. What did not generalise, and the fix
+
+Protonation failed on 6BOY and 6W8I, both on an incomplete aromatic ring:
+`No template found for residue 310 (TYR)`. Part 5 refused to rebuild rings on
+the grounds that walking a chain outward cannot close one.
+
+Surveying all six structures showed the problem is both small and uniform:
+
+| structure | residues | missing heavy atoms | all in rings? |
+|---|---|---|---|
+| 5T35 | 901 | 0 | |
+| 6BOY | 1310 | 7 | yes, 1 TYR |
+| 6HAY | 930 | 11 | yes, 1 PHE and 1 HSD |
+| 6BN7 | 1305 | 7 | yes, 1 TYR |
+| 6W8I | 1044 | 31 | yes, 3 TYR, 2 PHE, 1 HSD |
+| 7KHH | 470 | 0 | |
+
+Nine ring residues in all, and in every case the whole ring was missing from CG
+outwards with CB resolved. That is the tractable case, because the ring is a
+rigid planar unit: once CB is placed only chi1 and chi2 are free, and both are
+rotamer choices recorded as guesses like any other built atom. `RING_BUILD` now
+holds standard geometry for PHE, TYR, TRP and the histidine tautomers, and
+proline is still refused, since its ring closes onto the backbone nitrogen and
+ideal geometry would leave that closure strained. A test checks that a rebuilt
+phenylalanine ring closes, with every bond between 1.30 and 1.45 Angstrom, and
+is planar to an out-of-plane singular value below 1e-6.
+
+After that, every one of the six structures completes with zero missing heavy
+atoms.
+
+## 40. Three systems scored end to end
+
+| system | protein-protein vdW | elec | protein-ligand vdW | elec | intermolecular | total | per call |
+|---|---|---|---|---|---|---|---|
+| 5T35 / MZ1 | -20.58 | -103.33 | -73.82 | -1.75 | **-199.49** | -169.49 | 5.6 ms |
+| 6BOY / RN6 | -98.79 | -256.62 | -57.49 | -38.63 | **-451.53** | -421.53 | 15.3 ms |
+| 6W8I / TKY | -4.41 | -38.50 | -67.50 | -10.25 | **-120.65** | -90.65 | 5.5 ms |
+
+The spread is mostly interface size: 6BOY's mobile body is chains A and C
+together, 7308 atoms, against 727 for 6W8I's chain D. Two cautions on these
+numbers. The chain pairings were chosen to satisfy the linker, which is not the
+same as being the biological interface, and for an entry with several copies in
+the asymmetric unit that choice deserves checking. And the PROTAC conformational
+term is at its 30 kcal/mol cap in all three, for the reason given in section 36.
+
+## 41. A reproducibility limit the cache does not remove
+
+Clearing the prepared cache and rebuilding it moved the 5T35 protein
+electrostatic term from -113.24 to -103.33 kcal/mol. The cache makes a number
+reproducible for as long as it stands, which is what section 27 claimed, but it
+does not make the number canonical: a different protonation run gives a
+different cache and a shift of several kcal/mol. The honest reading is that
+OpenMM's hydrogen placement is a source of a few percent uncertainty in the
+electrostatic term, and the way to remove it rather than freeze it is to hand in
+a CHARMM PSF, where the hydrogens were placed once by CHARMM-GUI or Maestro and
+never move again.
+
+
+# Part 8 — does the energy mean anything, and can a search use it?
+
+Written after the meeting of 17 December 2026.  Two things were settled there.
+Dr. Villegas asked for a specific check before any search: generate random
+moves, do not accept or reject any of them, and see whether the arrangements
+that come out lower in energy are the ones with less clashing.  And he ruled out
+a separate minimisation step, on the grounds that the Monte Carlo is what brings
+the energy down.  Section 42 is the check he asked for and section 44 tests the
+claim he made.
+
+
+## 42. Random moves, scored, with nothing accepted or rejected
+
+`scan --score` makes random rigid-body moves of the target protein, closes the
+linker onto each one, scores it and counts how many atom pairs end up closer
+than 2.5 Angstrom.  No move is ever rejected on energy, so this surveys the
+landscape rather than searching it.  The clash count is computed by
+`PaperEnergy.clashes`, on exactly the coordinates the energy saw, hydrogens
+included, so the two numbers cannot drift apart.
+
+717 arrangements of MZ1 on 5T35, at six displacement magnitudes from 1 degree
+and 0.2 Angstrom up to 30 degrees and 5 Angstrom, 60 trials each, in two
+conditions.
+
+| linker start | n | energy, min / median / max (kcal/mol) | clashing pairs, min / median / max | Pearson | Spearman |
+|---|---|---|---|---|---|
+| crystal torsions | 360 | -181 / -132 / 189 837 | 30 / 53 / 824 | +0.983 | +0.632 |
+| re-closed from extended | 357 | 2 465 / 78 791 / 314 853 | 78 / 336 / 1 196 | +0.971 | +0.942 |
+
+The answer to the question as asked is yes, in both conditions and on both
+correlation measures.  Splitting the crystal-start set at its quartiles, the
+lowest energy quarter has a median of 53 clashing pairs and the highest quarter
+145.  The energy is measuring overlap, which is the least it had to do.
+
+Two things in that table matter more than the correlation.
+
+**The linker conformation dominates, not the protein pose.**  The first run of
+this check used `scan`'s default, which re-closes the linker from fully extended
+on every trial.  Under that default a 1 degree move scored a median of 81 706
+kcal/mol and a 30 degree move 65 354: no trend at all, because the randomly
+closed linker was jamming into the protein and swamping everything the protein
+move did.  Holding the linker at its crystal torsions instead recovers the trend
+completely:
+
+| displacement | 1 deg | 3 deg | 6 deg | 12 deg | 20 deg | 30 deg |
+|---|---|---|---|---|---|---|
+| median energy, kcal/mol | -169 | -169 | -140 | +1 208 | +4 617 | +10 603 |
+
+That is the behaviour a usable energy landscape has to show, and it is also the
+explanation for the Boltzmann average of +2 451 kcal/mol reported at the
+meeting: that number came from 50 independently re-closed conformers, every one
+of which overlapped the protein.  It is a property of how the conformers were
+generated, not of the energy function.
+
+**The closest contact distance is useless as a clash measure here.**  Its
+Spearman correlation with energy across the whole set is +0.015.  Almost every
+arrangement has some pair at around 0.3 Angstrom, so the minimum saturates
+immediately and carries no information.  The count of pairs below a threshold
+does carry information.  Anything built on `min_protein_distance` alone, which
+layer two reports, would therefore be measuring nothing.
+
+**An honest result that did not have to come out this way.**  The lowest energy
+found anywhere in the crystal-start set is -181.4 kcal/mol, which is 12 kcal/mol
+below the crystal pose itself at -169.5.  So this energy function does not place
+its minimum exactly on the deposited structure.  That is consistent with the
+paper's own conclusion that an all-atom force field energy does not by itself
+identify native-like structures, and it is the reason section 2.4 exists.
+
+
+## 43. The Monte Carlo layer
+
+`src/monte_carlo.py` takes two callables and drives them:
+
+```
+mover(state, rng)  ->  (new_state, info)   or (None, info) if impossible
+scorer(state)      ->  energy, or None if it cannot be scored
+```
+
+That is the interface Dr. Villegas described: feed in the energy from the last
+step, get back a trial move, hand it to the mover, score what comes back, hand
+that to the Monte Carlo.  The module imports nothing from the rest of the
+project.  It knows nothing about proteins, linkers or force fields, which is
+what lets `selftest` check the search on an analytic landscape with no structure
+file in sight, and what lets the 26 tests in `tests/test_monte_carlo.py` fail
+only when the search itself is wrong.
+
+The protocol defaults to the paper's section 2.3: 4000 steps, starting
+temperature 3000, exponential cooling with a time constant of 1000, maximum
+rotation 10 degrees, maximum translation 0.5 Angstrom, ten independent runs.
+
+Acceptance is Metropolis on `exp(-dE / T)` with the energy in kcal/mol and no
+Boltzmann constant, so T is a reduced temperature on the same scale as the
+energies.  The paper gives no units for its 3000, and this is the only reading
+under which the schedule behaves like a cooling schedule: at T = 3000 a 100
+kcal/mol uphill step is taken about 97 percent of the time, and by step 4000,
+where T has fallen to 55, about 16 percent.  Both ends are pinned by a test, so
+a later change to the constants cannot silently destroy the annealing.
+
+Two decisions worth recording.
+
+**A step whose linker will not close is rejected outright, never scored.**  It
+is not given a large energy and allowed to compete; it does not reach the
+acceptance test at all.  Giving it a number would mean inventing one, and the
+number chosen would set how often the search wandered into geometrically
+impossible regions.
+
+**The pose is carried as a transform back to the crystal frame, not as
+accumulated coordinates.**  Each state stores the rotation and translation that
+map the original protonated coordinates onto the current pose, and every score
+is computed from the originals.  Over 4000 steps, transforming coordinates by
+the previous pose each time would accumulate rounding into the trajectory.
+
+
+## 44. Does the search actually bring the energy down?
+
+Starting at the crystal pose answers nothing, because the search is being asked
+to improve on the answer.  A short run confirms it cannot: over 2 runs of 60
+steps the best energy stayed at the starting -169.486 and never improved.  The
+useful experiment is to displace the proteins first and ask whether the search
+finds its way back, which is Dr. Villegas's claim that the Monte Carlo does the
+minimising.  `mc --displace` sets that up.
+
+Ten runs of 4000 steps, from a pose displaced 20 degrees and 3 Angstrom, with
+everything else at the published values.  40 000 steps in 1705 s, 42.6 ms each.
+
+| | kcal/mol |
+|---|---|
+| crystal pose, for reference | -169.486 |
+| start, after the displacement | +1 012.956 |
+| best found, over all ten runs | **-151.363** |
+| best per run, median | -81.069 |
+| best per run, worst | -54.833 |
+| final state per run, median | +67.770 |
+
+So the claim holds in the direction that matters.  The search recovered 1 164
+kcal/mol without any minimisation step, and the structure it found has 39
+clashing pairs against 77 at the displaced start and 53 in the crystal pose
+itself.  It did not quite get back to -169.5, stopping about 18 kcal/mol short,
+which for a rigid-body search on a 10 degree step size is a reasonable place to
+stop.
+
+Of the 40 000 proposed steps, 529 were refused because the linker would not
+close: a median of 59 per run, about 1.5 percent.  Layer two's geometric filter
+is therefore doing real work inside the search without dominating it.
+
+
+## 45. The schedule does not converge, and the units are the likely reason
+
+The run above succeeds and still shows something wrong.  Two numbers give it
+away.
+
+**Nine of the ten runs found their best energy in the first 250 steps and never
+came back to it.**  Run 2 reached -151.4 at step 93 and finished at +166.5.  Run
+9 reached -122.2 at step 26 and finished at +211.9.  Over the last 500 steps the
+median accepted energy across runs is +94, which is 175 kcal/mol above where
+those same runs had already been.  The remaining 3 900 steps of each run did no
+useful work.
+
+**The acceptance rate barely moves.**  Pooled over all ten runs:
+
+| steps | mean T | accepted | median accepted energy |
+|---|---|---|---|
+| 0 to 500 | 2 362 | 85.5 % | +1 161 |
+| 500 to 1 500 | 1 151 | 84.3 % | +1 173 |
+| 1 500 to 2 500 | 423 | 80.3 % | +381 |
+| 2 500 to 3 500 | 156 | 79.2 % | +122 |
+| 3 500 to 4 000 | 71 | 76.8 % | +94 |
+
+A simulated annealing run is supposed to end with an acceptance rate in the low
+single digits.  This one ends at 77 percent, and the share of accepted moves
+that go uphill is 33 percent at the start and still 33 percent at the end.  The
+temperature falls by a factor of 55 and the search does not notice.  It is not
+annealing; it is a random walk with a slowly tightening leash.
+
+The reason is a unit ambiguity in the paper, and it is the same ambiguity as the
+one in beta.  Section 2.3 gives the starting temperature as 3000 and does not
+say in what.  Implemented as written, with the energy in kcal/mol and no
+Boltzmann constant, T = 3000 means an uphill step of 100 kcal/mol is taken 97
+percent of the time, and the final T = 55 still takes it 16 percent of the time.
+Near the basin, where neighbouring poses differ by tens of kcal/mol, the search
+can never settle.
+
+Read as Kelvin, with k_B = 0.0019872 kcal/mol/K, the same schedule runs from
+5.96 to 0.109 kcal/mol, which is 500 times colder and freezes hard.  That is the
+reading under which 3000 and 1000 are ordinary numbers for an annealing run, and
+it is almost certainly what was meant.  Section 46 tests it.
+
+
+## 46. Testing the two readings against each other
+
+The same problem, the same code, the same displaced starting pose, the same
+cooling time constant of 1000 and the same 4000 steps.  The only difference is
+the number passed to `--t-start`.
+
+| | as written, 3000 to 55 | as Kelvin, 5.96 to 0.109 |
+|---|---|---|
+| runs | 10 | 3 |
+| best found | -151.4 | **-197.5** |
+| best per run, median | -81.1 | **-189.0** |
+| best per run, worst | -54.8 | -144.2 |
+| final per run, median | +67.8 | **-189.0** |
+| gap between best and final, per run | 57 to 334 | **0.000, every run** |
+| step at which the best was first reached | 26 to 256, except one at 3944 | 2 664, 3 191, 3 658 |
+| uphill moves accepted, last 500 steps | 25.3 % | **0.0 %** |
+| steps whose linker would not close | 59 per run | 0 per run |
+
+Every run of the Kelvin reading finished sitting exactly on its own best
+structure, with a gap of 0.000 kcal/mol, and had accepted no uphill move since
+step 2 544.  That is a converged anneal.  Every run of the reading as written
+finished between 57 and 334 kcal/mol above a structure it had already visited
+and thrown away.  The difference is not marginal and it is not a tuning
+preference: one of these is a search and the other is a random walk.
+
+All three Kelvin runs also finished below the crystal pose, at -144.2, -189.0
+and -197.5 against -169.5, and the best structure has 47 clashing pairs against
+the crystal pose's 53.  This is the clearest statement yet of the limitation the
+paper itself reports: once the search is actually able to converge, what it
+converges on is not the deposited structure.  The energy function is doing what
+it was asked to do, and what it was asked to do is not enough to identify the
+native pose.  That is the argument for section 2.4, and for the empirical
+potentials generally.
+
+**What is not established.**  That k_B times Kelvin is what the paper meant is
+an inference from the numbers behaving correctly under it, not something the
+paper states.  3000 K is also a physically odd temperature to anneal a protein
+complex at, so "3000" may be a reduced temperature in units the methods section
+did not record.  What the comparison above does establish is that the schedule
+as literally written does not converge on this energy scale, so some such factor
+has to be present.  The question is worth putting to Dr. Villegas directly, and
+it is the same unit question as the one hanging over beta in section 2.3.
+
+Until it is settled, `--t-start` stays a command-line argument with the
+published default, so the tool reproduces the paper as written and the
+alternative is one flag away.
+
+
+## 47. Still outstanding after part 8
+
+1. The temperature units, above, and beta's units from section 22.
+2. The C-beta burial energy table for section 2.4, which is still the piece that
+   would let the pipeline rank poses rather than only score them.
+3. The PROTAC conformational term is still pinned at its 30 kcal/mol cap in
+   every run, so it contributes a constant and discriminates nothing.
+4. `--conformers` above 1 is implemented and untested at the paper's value of
+   100, which would cost a hundred closures and a hundred energy calls per step.
+5. A port of the energy to PyRosetta, agreed at the meeting of 17 December as
+   the step after this one.
+
+
+## 48. Reproducing part 8
+
+```bash
+# section 42, the sanity check, one magnitude of six
+protac_ccd.py scan --spec specs/mz1_complex.json --trials 60 \
+    --rotation 12 --translation 2 --score --start crystal --seed 7 \
+    --csv scan_12deg.csv
+
+# section 44, the published schedule
+protac_ccd.py mc --spec specs/mz1_complex.json \
+    --steps 4000 --runs 10 --seed 1 \
+    --displace 20 --displace-translation 3 \
+    --out output/mz1_mc_best.pdb --csv mc_trace_displaced.csv
+
+# section 46, the Kelvin reading
+protac_ccd.py mc --spec specs/mz1_complex.json \
+    --steps 4000 --runs 3 --seed 1 --t-start 5.96 \
+    --displace 20 --displace-translation 3 \
+    --out output/mz1_mc_best_kelvin.pdb --csv mc_trace_kelvin.csv
+
+# the search mathematics, no PDB and no parameters needed
+protac_ccd.py selftest --spec specs/synthetic_8joint.json
+python -m pytest tests -q
+```
+
+Timings on the machine used here: 28 minutes for the ten published-schedule
+runs, 5 minutes for the three Kelvin runs, 42.6 and 26.3 ms per step
+respectively.  The difference in cost per step is the acceptance rate: a
+rejected move costs only the closure, while an accepted one also costs the
+bookkeeping, and the warm schedule accepts three times as often.

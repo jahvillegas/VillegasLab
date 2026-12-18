@@ -1,2 +1,9 @@
 numpy>=1.24
 biopython>=1.81
+scipy>=1.10
+
+# Optional.  Needed for two things:
+#   - the OpenMM engine (src/energy_openmm.py), which cross-checks the numpy one
+#   - adding hydrogens and reading charmm36.xml when no CHARMM PSF is supplied
+# Everything else, including the numpy energy, runs without it.
+openmm>=8.0

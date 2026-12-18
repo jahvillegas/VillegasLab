@@ -1,10 +1,12 @@
 # START HERE
 
-A command-line tool for cyclic coordinate descent (CCD) closure of PROTAC linkers with the target protein and E3 ligase attached. It relies strictly on geometry using NumPy and Biopython, without Rosetta, OpenMM, energy functions, or Monte Carlo sampling.
+A command-line tool for modelling PROTAC ternary complexes, built in layers. Cyclic coordinate descent (CCD) closes the linker, rigid-body moves place the target protein against the E3 ligase, a CHARMM energy function scores the arrangement, and simulated annealing searches over it. Geometry uses NumPy and Biopython; scoring adds SciPy and OpenMM.
+
+The energy function and the search protocol follow Villegas et al., *Comput Struct Biotechnol J* 21 (2023) 1885-1892, [doi:10.1016/j.csbj.2023.02.049](https://doi.org/10.1016/j.csbj.2023.02.049).
 
 ## 1. Prerequisites
 
-Install Python 3 along with `numpy` and `biopython`:
+Install Python 3 along with `numpy`, `biopython`, `scipy` and `openmm`:
 
 ```bash
 python -m venv .venv
@@ -130,19 +132,55 @@ Because the three anchor atoms form a small triangle relative to an entire prote
 
 Protein pose error scales linearly with anchor RMSD (~14× for this anchor triangle). Increasing the anchor triangle area from 12.6 Å² to 30.6 Å² reduces the error at a 0.5 Å tolerance from 6.77 Å to 2.45 Å, while tightening the tolerance to 0.05 Å increases solver runtime only modestly (from 36 to 96 passes). Use `0.5` Å for linker-only runs and `0.05` Å once proteins are attached.
 
-## 7. Repository Layout
+## 7. Scoring and Searching
 
-* `protac_ccd.py`: Main CLI entry point with nine subcommands.
-* `src/`: Core library (`ccd_linker.py`, `linker_spec.py`, `protein_bodies.py`).
+Once the proteins are attached, an arrangement can be scored and then searched over. Both need parameters: CGenFF for the PROTAC, from the web server, and CHARMM for the proteins. See `params/README.md` for the download, and section 8 of `README.md` for the full walkthrough.
+
+**Score the crystal pose:**
+```bash
+PY protac_ccd.py score --spec specs/mz1_complex.json \
+    --cgenff cgenff/759.str --charmm-prm params/par_all36_cgenff.prm
+```
+Prints every term of the paper's section 2.3 energy separately, and lists every approximation made. MZ1 on 5T35 comes out at -169.5 kcal/mol.
+
+**Compare the two implementations:**
+```bash
+PY protac_ccd.py score --spec specs/mz1_complex.json --engine both
+```
+Runs the same energy through NumPy and through OpenMM and reports how far apart they are and how much they cost.
+
+**Check the energy tracks clashing, without searching:**
+```bash
+PY protac_ccd.py scan --spec specs/mz1_complex.json --trials 60 \
+    --rotation 12 --translation 2 --score --start crystal
+```
+
+**Search with simulated annealing:**
+```bash
+PY protac_ccd.py mc --spec specs/mz1_complex.json \
+    --displace 20 --displace-translation 3 --out output/mc_best.pdb
+```
+Defaults to the paper's protocol: 4000 steps, ten runs, starting temperature 3000, exponential cooling.
+
+## 8. Repository Layout
+
+* `protac_ccd.py`: Main CLI entry point with eleven subcommands.
+* `src/`: Core library. Geometry in `ccd_linker.py`, `linker_spec.py` and `protein_bodies.py`; parameters and structure preparation in `charmm_params.py` and `prepare.py`; the energy in `energy.py`, `energy_openmm.py`, `scoring.py` and `solvation.py`; the search in `monte_carlo.py`.
 * `specs/`: Control files, including `ANNOTATED_TEMPLATE.json`.
 * `data/`: Six benchmark structures from RCSB.
+* `cgenff/`: CGenFF stream files for the six benchmark PROTACs.
+* `params/`: CHARMM parameter files. Not in the repository; see `params/README.md`.
 * `example_output/`: Reference outputs for comparison.
 * `output/`: Default directory for generated files.
-* `tests/`: Automated suite of 42 tests (`PY -m pytest tests -q`).
+* `tests/`: Automated suite of 119 tests (`PY -m pytest tests -q`).
 * `scripts/`: Analysis scripts used to generate `report.md`.
 * `report.md`: Detailed technical write-up and benchmarks.
 * `README.md`: Full command reference.
 
-## 8. Limitations
+## 9. Limitations
 
-An accepted closure indicates geometric feasibility only, not physical validity. `protac-ccd` does not check for steric clashes, torsional strain, solvation, or interaction energies, and ignores hydrogen atoms by default. While it reports the closest approach distance between the two proteins, it never rejects poses based on clashes; downstream scoring, minimization, or Monte Carlo refinement should handle physical validation.
+An accepted closure indicates geometric feasibility only. Closure never rejects a pose for clashing; it reports the closest approach between the two proteins and leaves the judgement to the energy.
+
+The energy function is the paper's and inherits its scope: no solvation, no entropy, no explicit water, and the protein's own internal energy discarded. The paper's own finding is that an all-atom force field energy does not by itself pick out native-like structures, and that empirical potentials do the ranking; that section 2.4 rescoring is not implemented here.
+
+Nothing is energy-minimised at any point, so the PROTAC conformational term sits at its 30 kcal/mol cap for every ligand tested and acts as a constant. Hydrogens are built by OpenMM, whose placement is not reproducible between processes, so `prepare.py` caches them; a cache rebuilt from scratch can shift the protein electrostatic term by a few kcal/mol.

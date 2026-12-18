@@ -9,3 +9,13 @@ __pycache__/
 # Run results: keep the directory and its README, ignore everything else
 output/*
 !output/README.txt
+
+# CHARMM parameter files: large, and the MacKerell lab's rather than ours.
+# params/README.md says where to download them.
+params/*
+!params/README.md
+
+# Protonated structures cached by src/prepare.py.  Machine generated, and a
+# cache rebuilt from scratch does not reproduce the previous one bit for bit,
+# so it must not be shared through the repository.
+data/.prepared/

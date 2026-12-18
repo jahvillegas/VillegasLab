@@ -16,7 +16,11 @@ Subcommands
               DISTINCT closed conformations exist for that target
   move        one rigid-body move of the target protein, then close the linker
   scan        many rigid-body moves: which fraction can the linker span?
-  selftest    check the closure mathematics on a spec, no PDB needed
+              with --score, also whether the lower-energy ones clash less
+  cgenff      build the mol2 to upload to CGenFF, or check what came back
+  score       energy of a ternary complex (Villegas et al. 2023 section 2.3)
+  mc          Monte Carlo with simulated annealing on top of that energy
+  selftest    check the closure, energy and search mathematics, no PDB needed
 
 Run `protac_ccd.py <subcommand> --help` for the options of each.
 """
@@ -24,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import os
@@ -60,6 +65,119 @@ def _resolve_atoms(names, atom_names, what):
             raise SystemExit(f"error: {what} index {k} out of range")
         out.append(k)
     return out
+
+
+def _discover_parameters(args):
+    """Work out which parameter files to use, so the user need not repeat them.
+
+    Order of preference: what the command line says, then what the spec itself
+    recorded when ``attach`` was run, then whatever is sitting in ``params/``
+    and ``cgenff/`` next to the program.  Every choice made for the user is
+    printed, because a parameter file picked up silently is the kind of thing
+    that makes two runs disagree for no visible reason.
+    """
+    notes = []
+    cgenff = getattr(args, "cgenff", None)
+    prm = list(getattr(args, "charmm_prm", None) or [])
+
+    recorded = {}
+    try:
+        with open(args.spec) as fh:
+            recorded = json.load(fh).get("parameters", {}) or {}
+    except Exception:                                       # noqa: BLE001
+        recorded = {}
+    base = os.path.dirname(os.path.abspath(args.spec))
+
+    def resolve(p):
+        return p if os.path.isabs(p) else os.path.normpath(os.path.join(base, p))
+
+    if not cgenff and recorded.get("cgenff"):
+        cand = resolve(recorded["cgenff"])
+        if os.path.exists(cand):
+            cgenff = cand
+            notes.append(f"cgenff           {os.path.relpath(cand)} (from the spec)")
+    if not prm and recorded.get("charmm_prm"):
+        for p in recorded["charmm_prm"]:
+            cand = resolve(p)
+            if os.path.exists(cand):
+                prm.append(cand)
+        if prm:
+            notes.append("charmm-prm       "
+                         + ", ".join(os.path.basename(p) for p in prm)
+                         + " (from the spec)")
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    if not cgenff:
+        resname = None
+        try:
+            with open(args.spec) as fh:
+                resname = (json.load(fh).get("source", {}) or {}).get("resname")
+        except Exception:                                   # noqa: BLE001
+            pass
+        for folder in (os.path.join(here, "cgenff"), os.path.join(base, "cgenff")):
+            if resname and os.path.isdir(folder):
+                for ext in (".str", ".STR"):
+                    cand = os.path.join(folder, f"{resname}{ext}")
+                    if os.path.exists(cand):
+                        cgenff = cand
+                        notes.append(f"cgenff           {os.path.relpath(cand)} "
+                                     f"(found for residue {resname})")
+                        break
+            if cgenff:
+                break
+    if not prm:
+        import glob as _g
+        for folder in (os.path.join(here, "params"), os.path.join(base, "params")):
+            if not os.path.isdir(folder):
+                continue
+            # prefer the current CGenFF file over the back-compatibility one
+            found = sorted(_g.glob(os.path.join(folder, "par_all36_cgenff.prm")))
+            if not found:
+                found = sorted(_g.glob(os.path.join(folder, "par_all36_cgenff*.prm")))
+            if found:
+                prm = [found[0]]
+                notes.append(f"charmm-prm       {os.path.relpath(found[0])} "
+                             "(found in params/)")
+                break
+    return cgenff, prm, notes
+
+
+def _best_anchor_triangle(coords, frag, min_area):
+    """The widest triangle available inside any one rigid fragment.
+
+    Three anchors must be mutually rigid, so they have to come from a single
+    rigid fragment, and the wider the triangle they span the more tightly they
+    fix the warhead's orientation.  Searching the largest few fragments for the
+    maximum-area triple is therefore a better default than a guess: on RN6 it
+    finds 14.9 A^2 where a plausible hand pick gave 1.05.
+
+    The choice is still the user's to check, since nothing here knows which end
+    of the molecule is the warhead that has to reach the moving protein.
+    """
+    import itertools
+    groups = {}
+    for i in range(len(coords)):
+        groups.setdefault(frag[i], []).append(i)
+    best = (0.0, None, 0)
+    for members in sorted(groups.values(), key=len, reverse=True)[:4]:
+        if len(members) < 3:
+            continue
+        # a big fragment makes the exhaustive triple search expensive, so when
+        # it is large take the convex-hull-ish extremes by pairwise distance
+        pool = members
+        if len(members) > 24:
+            pts = np.asarray([coords[i] for i in members])
+            centre = pts.mean(axis=0)
+            order = np.argsort(-np.linalg.norm(pts - centre, axis=1))
+            pool = [members[k] for k in order[:24]]
+        for tri in itertools.combinations(pool, 3):
+            p = np.asarray([coords[i] for i in tri])
+            area = 0.5 * float(np.linalg.norm(np.cross(p[1] - p[0], p[2] - p[0])))
+            if area > best[0]:
+                best = (area, list(tri), len(members))
+    if best[1] is None or best[0] < min_area:
+        return None, best[0], best[2]
+    return best[1], best[0], best[2]
 
 
 def _load(spec_path):
@@ -125,11 +243,29 @@ def cmd_make_spec(args):
     bonds = ls.infer_bonds(coords, elements, args.tolerance)
     free, flagged = ls.candidate_torsions(coords, elements, bonds,
                                           strict=not args.allow_conjugated)
-    anchors = _resolve_atoms(args.anchors, names, "anchor")
+    frag, nf, tree = ls.fragment_tree(n, bonds, free)
+
+    if getattr(args, "auto_anchors", False):
+        anchors, tri_area, frag_size = _best_anchor_triangle(
+            coords, frag, args.min_triangle_area)
+        if anchors is None:
+            raise SystemExit(
+                "error: no rigid fragment offers three atoms with a triangle "
+                f"area of at least {args.min_triangle_area:g} A^2.\n"
+                "       Pick anchors by hand with --anchors, or lower "
+                "--min-triangle-area.")
+        print(f"auto-anchors     {' '.join(names[a] for a in anchors)}  "
+              f"({tri_area:.1f} A^2, from a rigid fragment of {frag_size} atoms)")
+        print("                 chosen by maximising the triangle area; check "
+              "they sit on the warhead you mean")
+    else:
+        if not args.anchors:
+            raise SystemExit("error: give three atoms with --anchors, or use "
+                             "--auto-anchors to pick the widest triangle")
+        anchors = _resolve_atoms(args.anchors, names, "anchor")
     if len(set(anchors)) != 3:
         raise SystemExit("error: --anchors needs three distinct atoms")
 
-    frag, nf, tree = ls.fragment_tree(n, bonds, free)
     fa = {frag[a] for a in anchors}
     if len(fa) != 1:
         groups = {}
@@ -390,6 +526,321 @@ def cmd_sample(args):
 
 # ---------------------------------------------------------------- selftest
 
+def cmd_cgenff(args):
+    """Prepare the upload file for CGenFF, or validate what came back.
+
+    CGenFF parameters cannot be generated locally: its charges come from a
+    bond-charge increment table that lives in the program and in no distributed
+    force field file.  Everything either side of the upload is automated here,
+    so the manual part is one drag and drop per molecule, once.
+    """
+    try:
+        import ligand_prep as lp
+    except ImportError as exc:
+        raise SystemExit(f"error: could not import ligand_prep: {exc}")
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    out_dir = args.out_dir or os.path.join(here, "cgenff")
+    os.makedirs(out_dir, exist_ok=True)
+
+    if args.check:
+        spec = _load(args.spec) if args.spec else None
+        names = list(spec.atom_names) if spec is not None else []
+        try:
+            info = lp.check_stream_file(args.check, names, args.resname)
+        except Exception as exc:                            # noqa: BLE001
+            raise SystemExit(f"error: {exc}")
+        print(f"{os.path.basename(args.check)}")
+        print(f"  residue          {info['resname']}")
+        print(f"  CGenFF version   {info['version'] or 'not declared'}")
+        print(f"  atoms            {info['atoms']}"
+              + (f", spec needs {info['spec_atoms']}" if names else ""))
+        print(f"  net charge       {info['net_charge']:+.4f} e")
+        print(f"  distinct types   {len(info['types'])}")
+        if info["lone_pairs"]:
+            print(f"  lone pairs       {', '.join(info['lone_pairs'])} "
+                  "(massless halogen sites, handled automatically)")
+        for nm, p, c in info["penalties"]:
+            flag = ("  EXTENSIVE VALIDATION REQUIRED" if p > 100 else
+                    "  validation recommended" if p > 50 or c > 50 else "")
+            print(f"  penalties        {nm}: parameter {p:.1f}, charge {c:.1f}{flag}")
+        if info["absent"]:
+            print(f"  PROBLEM          {len(info['absent'])} spec atom(s) are not "
+                  f"in the stream file: {', '.join(info['absent'][:8])}")
+            print("                   the stream file must come from the same "
+                  "ligand definition the spec was built from")
+            return 1
+        if names:
+            print("  every spec atom is present, so this file is ready to score with")
+        dest = os.path.join(out_dir, f"{info['resname']}.str")
+        if os.path.abspath(dest) != os.path.abspath(args.check):
+            import shutil
+            shutil.copy(args.check, dest)
+            print(f"  filed as         {os.path.relpath(dest)} "
+                  "(so 'score' finds it by residue name)")
+        return 0
+
+    resnames = list(args.resname_list or ([args.resname] if args.resname else []))
+    if not resnames and args.spec:
+        try:
+            with open(args.spec) as fh:
+                rn = (json.load(fh).get("source", {}) or {}).get("resname")
+            if rn:
+                resnames = [rn]
+        except Exception:                                   # noqa: BLE001
+            pass
+    if not resnames:
+        raise SystemExit(
+            "error: name the ligand(s) with --resname or --resname-list, or give "
+            "a --spec to take the residue name from")
+
+    cache = os.path.join(here, "data", ".components")
+    written = []
+    for rn in resnames:
+        try:
+            comp = lp.fetch_component(rn, cache_dir=cache)
+        except lp.LigandPrepError as exc:
+            print(f"{rn}: {exc}")
+            continue
+        path = os.path.join(out_dir, f"{rn.upper()}.mol2")
+        stats = lp.write_mol2(path, rn, comp)
+        written.append(path)
+        print(f"{rn.upper()}: wrote {os.path.relpath(path)}  "
+              f"{stats['atoms']} atoms ({stats['heavy']} heavy, "
+              f"{stats['hydrogens']} H), {stats['bonds']} bonds, "
+              f"{stats['aromatic_atoms']} aromatic atoms")
+    if not written:
+        return 1
+    print()
+    for line in lp.upload_instructions(written, os.path.relpath(out_dir)):
+        print(line)
+    return 0
+
+
+class _ComplexState:
+    """One arrangement of the complex: where the mobile protein is, and the
+    linker conformation that holds it there.
+
+    ``R`` and ``t`` carry the pose back to the crystal frame the energy bodies
+    were built in, so every score is computed from the original protonated
+    coordinates rather than from a pose that has been transformed four thousand
+    times in a row.  That keeps rounding out of the trajectory.
+    """
+
+    __slots__ = ("mobile", "anchors", "ligand", "R", "t")
+
+    def __init__(self, mobile, anchors, ligand, R, t):
+        self.mobile = mobile        # geometric heavy atoms, current pose
+        self.anchors = anchors      # (3, 3) anchor positions, current pose
+        self.ligand = ligand        # (n_atoms, 3) linker heavy atoms
+        self.R = R                  # crystal frame -> current pose
+        self.t = t
+
+
+def _complex_mover(spec, bodies, args, tol):
+    """The mover the Monte Carlo drives: perturb, then re-close the linker.
+
+    Returns ``(None, info)`` when the linker cannot span the proposed
+    arrangement.  The Monte Carlo rejects such a step outright rather than
+    scoring it, which is what the published protocol does.
+    """
+    anchors0 = spec.coords[spec.anchors]
+    mobile0 = bodies["mobile"]
+
+    def mover(state, rng):
+        pivot = (state.mobile.coords.mean(axis=0) if args.pivot == "protein"
+                 else state.anchors.mean(axis=0))
+        R, t, info = pb.random_rigid_move(rng, args.rotation, args.translation,
+                                          pivot)
+        targets = state.anchors @ R.T + t
+        start = (cl.extend_linker(spec)[0] if args.start == "extended"
+                 else np.array(state.ligand, copy=True))
+        res = cl.ccd_close(spec, start, targets, rmsd_tolerance=tol,
+                           max_iterations=args.max_iterations,
+                           stall_passes=args.stall_passes)
+        info = {"rotation_deg": round(info["rotation_deg"], 3),
+                "translation": round(info["translation"], 4),
+                "passes": res.iterations,
+                "final_rmsd": round(float(res.rmsd), 4),
+                "closed": bool(res.converged)}
+        if not res.converged:
+            return None, info
+        R2, t2 = pb.rigid_transform(anchors0, res.coords[spec.anchors])
+        moved = mobile0.transformed(R2, t2)
+        info["min_protein_distance"] = round(
+            pb.min_interbody_distance(bodies["fixed"].coords, moved.coords), 2)
+        return _ComplexState(moved, res.coords[spec.anchors], res.coords,
+                             R2, t2), info
+
+    return mover
+
+
+def _complex_scorer(energy, conformers: int = 1, beta: float = 0.5,
+                    spec=None, tol=None, args=None, seed: int = 0):
+    """The scorer the Monte Carlo drives.
+
+    With ``conformers`` at 1 the state is scored as it stands.  Above 1 the
+    linker is re-closed that many times onto the same anchors, from randomised
+    torsions so the conformations really differ, and the paper's Boltzmann
+    weighted average over them is used instead.  That is section 2.3's own
+    prescription, and it costs one closure plus one energy call per conformer
+    per step, so the default is 1 and the paper's 100 is opt-in.
+    """
+    extended = cl.extend_linker(spec)[0] if (conformers > 1 and spec is not None) \
+        else None
+
+    def scorer(state):
+        if conformers <= 1:
+            return float(energy.score(state.ligand, R=state.R, t=state.t).total)
+        # Seeded from the state itself, so re-scoring the same arrangement
+        # returns the same number and the search stays reproducible.
+        rng = np.random.default_rng(
+            [seed, int(np.frombuffer(
+                hashlib.sha256(np.ascontiguousarray(state.ligand, float)
+                               .tobytes()).digest()[:8], dtype=np.uint64)[0]
+                % (2 ** 63))])
+        frames = [state.ligand]
+        for _ in range(conformers - 1):
+            start, _ = cl.perturb_torsions(spec, rng, 180.0, coords=extended)
+            res = cl.ccd_close(spec, start, state.anchors, rmsd_tolerance=tol,
+                               max_iterations=args.max_iterations,
+                               stall_passes=args.stall_passes)
+            if res.converged:
+                frames.append(res.coords)
+        mean, _e, _w = energy.boltzmann_average(frames, R=state.R, t=state.t,
+                                                beta=beta)
+        return float(mean)
+
+    return scorer
+
+
+def _energy_setup(args, spec, announce: bool = True):
+    """Build the energy for a spec, turning setup failures into messages.
+
+    Shared by ``score``, ``scan --score`` and ``mc`` so all three resolve the
+    parameter files the same way and report the same approximations.
+    """
+    try:
+        import scoring as sg
+    except ImportError as exc:
+        raise SystemExit(f"error: could not import the scoring module: {exc}")
+
+    cgenff, prm, how = _discover_parameters(args)
+    if announce and how:
+        for line in how:
+            print(line)
+    try:
+        setup = sg.build_energy(
+            spec, args.spec, cgenff=cgenff,
+            charmm_rtf=getattr(args, "charmm_rtf", []), charmm_prm=prm,
+            fixed_psf=getattr(args, "fixed_psf", None),
+            fixed_pdb=getattr(args, "fixed_pdb", None),
+            mobile_psf=getattr(args, "mobile_psf", None),
+            mobile_pdb=getattr(args, "mobile_pdb", None),
+            cutoff=args.cutoff, pair_cap=args.pair_cap,
+            ligand_cap=args.ligand_cap)
+    except (sg.ScoringSetupError, OSError) as exc:
+        raise SystemExit(f"error: {exc}")
+    except Exception as exc:                                # noqa: BLE001
+        # charmm_params raises MissingParameters, a KeyError, when an atom or a
+        # type has no entry.  That is a user-facing problem with the files
+        # supplied, not a bug, so it gets a message rather than a traceback.
+        name = type(exc).__name__
+        if name in ("MissingParameters", "PreparationError"):
+            raise SystemExit(f"error: {str(exc).strip(chr(39))}")
+        raise
+    if announce:
+        print(setup.describe())
+    return setup
+
+
+def cmd_score(args):
+    """Energy of one ternary complex, every term of the paper reported apart."""
+    import time
+
+    spec = _load(args.spec)
+    setup = _energy_setup(args, spec)
+    e = setup.energy
+
+    if args.ligand_pdb:
+        coords, names, _el, _ix = cl.read_residue_coords(
+            args.ligand_pdb, "L", None, None, None, False)
+        if len(coords) != len(spec.coords):
+            raise SystemExit(
+                f"error: {args.ligand_pdb} has {len(coords)} atoms, the spec has "
+                f"{len(spec.coords)}")
+        lig = coords
+        where = args.ligand_pdb
+    else:
+        lig = np.array(spec.coords, copy=True)
+        where = "the spec's own coordinates"
+
+    print(f"\nconformation      {where}")
+    t0 = time.perf_counter()
+    terms = e.score(lig)
+    dt = time.perf_counter() - t0
+    print(f"{'':18s}{'vdW':>14s}{'electrostatic':>16s}")
+    print(f"protein-protein   {terms.vdw_protein_protein:14.3f}"
+          f"{terms.elec_protein_protein:16.3f}")
+    print(f"protein-ligand    {terms.vdw_protein_ligand:14.3f}"
+          f"{terms.elec_protein_ligand:16.3f}")
+    print(f"ligand internal   {terms.vdw_ligand_internal:14.3f}"
+          f"{terms.elec_ligand_internal:16.3f}")
+    print(f"ligand dihedral   {terms.dihedral:14.3f}")
+    print(f"PROTAC conformational   {terms.ligand_conformational_raw:10.3f} raw "
+          f"-> {terms.ligand_conformational:.3f} after the "
+          f"{args.ligand_cap:g} kcal/mol cap")
+    print(f"intermolecular    {terms.intermolecular:14.3f} kcal/mol")
+    print(f"TOTAL             {terms.total:14.3f} kcal/mol")
+    print(f"pairs inside the cutoff {terms.n_pairs}, terms hitting the cap "
+          f"{terms.n_capped}")
+    print(f"one energy call   {dt*1000:.2f} ms")
+
+    if args.engine in ("openmm", "both"):
+        try:
+            import energy_openmm as eo
+            omm = eo.OpenMMEnergy(e.fixed, e.mobile, e.ligand,
+                                  cutoff=args.cutoff, pair_cap=args.pair_cap,
+                                  ligand_cap=args.ligand_cap)
+            t0 = time.perf_counter()
+            b = omm.terms(lig)
+            dto = time.perf_counter() - t0
+            rel = abs(terms.total - b["total"]) / max(1.0, abs(terms.total))
+            print(f"\nOpenMM engine")
+            print(f"  intermolecular  {b['intermolecular']:14.3f} kcal/mol")
+            print(f"  PROTAC conf     {b['ligand_conformational']:14.3f} kcal/mol")
+            print(f"  TOTAL           {b['total']:14.3f} kcal/mol")
+            print(f"  disagreement with numpy: {rel:.2e} relative")
+            print(f"  one energy call {dto*1000:.2f} ms "
+                  f"({dto/max(dt,1e-9):.0f}x the numpy cost)")
+        except Exception as exc:                            # noqa: BLE001
+            print(f"\nOpenMM engine unavailable: {exc}")
+
+    if args.conformers:
+        frames = sg.read_conformers(args.conformers, len(spec.coords))
+        t0 = time.perf_counter()
+        avg, energies, w = e.boltzmann_average(frames, beta=args.beta)
+        dte = time.perf_counter() - t0
+        print(f"\nensemble of {len(frames)} conformers from "
+              f"{os.path.basename(args.conformers)}")
+        print(f"  lowest            {energies.min():14.3f} kcal/mol")
+        print(f"  plain mean        {energies.mean():14.3f} kcal/mol")
+        print(f"  Boltzmann average {avg:14.3f} kcal/mol  (beta {args.beta:g})")
+        print(f"  effective conformers carrying the weight "
+              f"{1.0/float(np.sum(w**2)):.1f} of {len(frames)}")
+        print(f"  {dte*1000:.0f} ms for the ensemble "
+              f"({dte/len(frames)*1000:.2f} ms per conformer)")
+
+    if args.csv:
+        with open(args.csv, "w", newline="") as fh:
+            wr = csv.writer(fh)
+            d = terms.as_dict()
+            wr.writerow(sorted(d))
+            wr.writerow([d[k] for k in sorted(d)])
+        print(f"\nwrote {args.csv}")
+    return 0
+
+
 def cmd_selftest(args):
     spec = _load(args.spec)
     rng = np.random.default_rng(args.seed)
@@ -446,6 +897,111 @@ def cmd_selftest(args):
     check("refuses a geometrically impossible target",
           (not r2.converged) and r2.rmsd >= floor - 1e-6,
           f"(best {r2.rmsd:.3f} A, floor {floor:.3f} A)")
+
+    # ---- the scoring layer, on a system built here so no PDB is needed ----
+    try:
+        import energy as en
+    except ImportError:
+        en = None
+    if en is not None:
+        srng = np.random.default_rng(args.seed + 1)
+        F = en.Body(srng.uniform(-5, 2, (60, 3)), srng.normal(0, 0.3, 60),
+                    srng.uniform(0.02, 0.2, 60), srng.uniform(1.4, 2.1, 60), "F")
+        Mb = en.Body(srng.uniform(0, 6, (45, 3)), srng.normal(0, 0.3, 45),
+                     srng.uniform(0.02, 0.2, 45), srng.uniform(1.4, 2.1, 45), "M")
+        nl = 12
+        cL = np.cumsum(srng.normal(0, 1.2, (nl, 3)), axis=0)
+        lbonds = [(i, i + 1) for i in range(nl - 1)]
+        Lg = en.LigandBody(
+            cL, srng.normal(0, 0.2, nl), srng.uniform(0.02, 0.2, nl),
+            srng.uniform(1.4, 2.0, nl), "L", bonds=lbonds,
+            dihedral_terms=[(a, b, c, d, 0.3, 2, 180.0)
+                            for a, b, c, d in en.proper_dihedrals(lbonds, nl)])
+        ee = en.PaperEnergy(F, Mb, Lg)
+
+        # the Lennard-Jones minimum is a value known exactly in advance
+        A1 = en.Body(np.zeros((1, 3)), np.zeros(1), np.array([0.1]),
+                     np.array([1.0]), "a")
+        B1 = en.Body(np.array([[2.0, 0.0, 0.0]]), np.zeros(1), np.array([0.1]),
+                     np.array([1.0]), "b")
+        e1 = en.PaperEnergy(A1, B1, en.LigandBody(
+            np.zeros((0, 3)), np.zeros(0), np.zeros(0), np.zeros(0), "n"))
+        v1, _, _, _ = e1.protein_protein()
+        check("Lennard-Jones minimum is -epsilon at Rmin", abs(v1 + 0.1) < 1e-12,
+              f"({v1:+.12f} against -0.100000000000)")
+
+        # epsilon = r makes the Coulomb term fall as 1/r^2
+        def coul(r):
+            a = en.Body(np.zeros((1, 3)), np.array([1.0]), np.zeros(1),
+                        np.zeros(1), "a")
+            b = en.Body(np.array([[r, 0.0, 0.0]]), np.array([1.0]), np.zeros(1),
+                        np.zeros(1), "b")
+            return en.PaperEnergy(a, b, en.LigandBody(
+                np.zeros((0, 3)), np.zeros(0), np.zeros(0), np.zeros(0), "n")
+            ).protein_protein()[1]
+        ratio = coul(2.0) / coul(4.0)
+        check("distance dependent dielectric gives a 1/r^2 Coulomb term",
+              abs(ratio - 4.0) < 1e-9, f"(doubling r divides the term by {ratio:.6f})")
+
+        same = (ee.score(cL).total, ee.score(cL).total)
+        check("the same complex scores identically twice",
+              same[0] == same[1], f"({same[0]:.12f})")
+
+        try:
+            import energy_openmm as eo
+            omm = eo.OpenMMEnergy(F, Mb, Lg)
+            a = ee.score(cL).total
+            b = omm.terms(cL)["total"]
+            rel = abs(a - b) / max(1.0, abs(a))
+            check("the numpy and OpenMM engines agree", rel < 1e-6,
+                  f"({a:.6f} against {b:.6f}, {rel:.1e} relative)")
+        except Exception as exc:                            # noqa: BLE001
+            print(f"  [skip] OpenMM engine not available ({str(exc)[:60]})")
+
+    # ---- the Monte Carlo, on an analytic landscape ------------------------
+    # No PDB, no force field, no linker: if these fail the search is wrong.
+    try:
+        import monte_carlo as mcm
+    except ImportError as exc:
+        print(f"  [skip] Monte Carlo module not available ({str(exc)[:60]})")
+    else:
+        sch = mcm.Schedule()
+        check("cooling schedule is the paper's 4000 / 3000 / 1000",
+              sch.steps == 4000 and sch.t_start == 3000.0 and sch.tau == 1000.0)
+        check("temperature falls by a factor of e per time constant",
+              abs(sch.temperature(1000) - 3000.0 / math.e) < 1e-9,
+              f"({sch.temperature(1000):.3f})")
+        check("a downhill move is always accepted",
+              all(mcm.accept(-1.0, 1.0, u) for u in (0.0, 0.5, 1 - 1e-12)))
+
+        delta, temp, draws = 4.0, 2.0, 40000
+        r2 = np.random.default_rng(12345)
+        rate = sum(mcm.accept(delta, temp, float(r2.random()))
+                   for _ in range(draws)) / draws
+        want = math.exp(-delta / temp)
+        check("uphill acceptance follows exp(-dE/T)", abs(rate - want) < 0.01,
+              f"({rate:.4f} vs {want:.4f})")
+
+        centre = np.array([3.0, -2.0])
+        res = mcm.anneal(
+            np.array([20.0, 20.0]),
+            lambda x: float(np.sum((np.asarray(x) - centre) ** 2)),
+            lambda x, g: (np.asarray(x) + g.normal(scale=0.5, size=2), {}),
+            schedule=mcm.Schedule(steps=3000, t_start=50.0, tau=500.0),
+            rng=np.random.default_rng(0))
+        check("the search finds the minimum of a known landscape",
+              res.best_energy < 1.0,
+              f"(reached {res.best_energy:.4f} from {res.start_energy:.1f})")
+        check("the best energy never rises along a run",
+              all(b <= a for a, b in zip([r.best for r in res.trace],
+                                         [r.best for r in res.trace][1:])))
+
+        nulls = mcm.anneal(5.0, float, lambda _x, _g: (None, {}),
+                           schedule=mcm.Schedule(steps=25),
+                           rng=np.random.default_rng(0))
+        check("a move that cannot close is rejected, not scored",
+              nulls.accepted == 0 and nulls.closure_failures == 25
+              and nulls.best_energy == 5.0)
 
     print("ALL CHECKS PASSED" if ok else "SOME CHECKS FAILED")
     return 0 if ok else 1
@@ -537,9 +1093,28 @@ def cmd_attach(args):
                    "name": args.mobile_name or "mobile protein"},
     }
     out = args.out or args.spec
+    # Record the parameter files alongside the proteins, so that a later
+    # `score --spec <this>` needs no further arguments.  Paths are stored
+    # relative to the spec, which keeps the package movable.
+    base = os.path.dirname(os.path.abspath(out))
+    if args.cgenff or args.charmm_prm:
+        block = dict(d.get("parameters", {}) or {})
+        if args.cgenff:
+            block["cgenff"] = os.path.relpath(
+                os.path.abspath(args.cgenff), base).replace("\\", "/")
+        if args.charmm_prm:
+            block["charmm_prm"] = [
+                os.path.relpath(os.path.abspath(p), base).replace("\\", "/")
+                for p in args.charmm_prm]
+        block["_comment"] = ("parameter files for 'score'; override them on the "
+                             "command line at any time")
+        d["parameters"] = block
     with open(out, "w") as fh:
         json.dump(d, fh, indent=2)
     print(f"wrote {out}")
+    if d.get("parameters"):
+        print("  parameters recorded, so 'score --spec "
+              f"{os.path.basename(out)}' needs nothing further")
     print(f"  fixed    {args.fixed_name or 'protein'} chains "
           f"{','.join(args.fixed_chains)}: {len(fixed)} atoms "
           f"(holds the root end, {d_fixed_root:.1f} A away)")
@@ -642,9 +1217,32 @@ def cmd_scan(args):
     rng = np.random.default_rng(args.seed)
     rows, kept = [], 0
     os.makedirs(args.out_dir, exist_ok=True) if args.out_dir else None
+
+    # --score turns this into the sanity check Dr. Villegas asked for on
+    # 17 December 2026: random moves with no accepting or rejecting, scored, to
+    # see whether the arrangements that come out lower in energy are the ones
+    # with less clashing.  Nothing here feeds the energy back into the search.
+    energy = None
+    anchors0 = spec.coords[spec.anchors]
+    if getattr(args, "score", False):
+        energy = _energy_setup(args, spec).energy
+        print()
+
     for k in range(args.trials):
         row, res, placed, _t = _one_move(spec, bodies, rng, args, tol)
         row["trial"] = k
+        if energy is not None and row["accepted"]:
+            R2, t2 = pb.rigid_transform(anchors0, res.coords[spec.anchors])
+            terms = energy.score(res.coords, R=R2, t=t2)
+            clash = energy.clashes(res.coords, R=R2, t=t2,
+                                   threshold=args.clash_threshold)
+            row["energy"] = round(terms.total, 3)
+            row["intermolecular"] = round(terms.intermolecular, 3)
+            row["protac_conformational"] = round(terms.ligand_conformational, 3)
+            row["clashes"] = clash["total"]
+            row["clashes_protein_protein"] = clash["protein_protein"]
+            row["closest_any"] = (round(clash["closest_any"], 3)
+                                  if np.isfinite(clash["closest_any"]) else "")
         rows.append(row)
         if row["accepted"] and args.out_dir and kept < args.max_write:
             _write_complex(os.path.join(args.out_dir, f"accepted_{kept:03d}.pdb"),
@@ -668,9 +1266,40 @@ def cmd_scan(args):
         print(f"passes to close  median {int(np.median(p))}, max {max(p)}")
         print(f"closest contact  median {np.median(d):.2f} A, min {min(d):.2f} A "
               f"(diagnostic only)")
+
+    scored = [r for r in acc if "energy" in r]
+    if scored:
+        e = np.array([r["energy"] for r in scored], float)
+        c = np.array([r["clashes"] for r in scored], float)
+        print()
+        print(f"scored           {len(scored)} arrangements, "
+              f"{args.clash_threshold:g} A clash threshold")
+        print(f"energy           min {e.min():.1f}, median {np.median(e):.1f}, "
+              f"max {e.max():.1f} kcal/mol")
+        print(f"clashing pairs   min {int(c.min())}, median {int(np.median(c))}, "
+              f"max {int(c.max())}")
+        if len(scored) >= 3 and e.std() > 0 and c.std() > 0:
+            r_p = float(np.corrcoef(e, c)[0, 1])
+            order_e = np.argsort(np.argsort(e))
+            order_c = np.argsort(np.argsort(c))
+            r_s = float(np.corrcoef(order_e, order_c)[0, 1])
+            print(f"correlation      Pearson {r_p:+.3f}, Spearman {r_s:+.3f} "
+                  f"between energy and clashing pairs")
+            lo = e <= np.percentile(e, 25)
+            hi = e >= np.percentile(e, 75)
+            print(f"lowest quarter   median {int(np.median(c[lo]))} clashing pairs")
+            print(f"highest quarter  median {int(np.median(c[hi]))} clashing pairs")
+            print("a positive correlation is the expected result: the "
+                  "arrangements that score lower are the ones that clash less")
+        else:
+            print("too few scored arrangements, or no spread, to correlate")
+
     if args.csv:
         keys = ["trial", "rotation_deg", "translation", "accepted", "stopped",
                 "passes", "final_rmsd", "pose_deviation", "min_protein_distance"]
+        if scored:
+            keys += ["energy", "intermolecular", "protac_conformational",
+                     "clashes", "clashes_protein_protein", "closest_any"]
         with open(args.csv, "w", newline="") as fh:
             w = csv.DictWriter(fh, fieldnames=keys)
             w.writeheader()
@@ -679,6 +1308,151 @@ def cmd_scan(args):
         print(f"wrote            {args.csv}")
     if args.out_dir:
         print(f"wrote            {kept} accepted complexes in {args.out_dir}")
+    return 0
+
+
+def cmd_mc(args):
+    """Monte Carlo with simulated annealing on top of the energy function."""
+    import time
+    try:
+        import monte_carlo as mc
+    except ImportError as exc:
+        raise SystemExit(f"error: could not import the Monte Carlo module: {exc}")
+
+    spec = _load(args.spec)
+    bodies = _load_bodies(spec, args.spec)
+    tol = args.rmsd_tolerance or spec.rmsd_tolerance
+    setup = _energy_setup(args, spec)
+    energy = setup.energy
+
+    schedule = mc.Schedule(steps=args.steps, t_start=args.t_start, tau=args.tau)
+    mover = _complex_mover(spec, bodies, args, tol)
+    scorer = _complex_scorer(energy, conformers=args.conformers, beta=args.beta,
+                             spec=spec, tol=tol, args=args, seed=args.seed)
+
+    anchors0 = spec.coords[spec.anchors]
+    start = _ComplexState(bodies["mobile"], anchors0,
+                          np.array(spec.coords, copy=True), None, None)
+    crystal_energy = float(energy.score(start.ligand).total)
+    # Measured now, before any displacement moves ``start`` out from under it.
+    crystal_clash = energy.clashes(start.ligand,
+                                   threshold=args.clash_threshold)
+
+    # Starting at the crystal pose asks the search to improve on the answer,
+    # which it cannot.  Displacing first asks the question that matters: from a
+    # bad arrangement, does the Monte Carlo bring the energy back down?
+    displaced_from = None
+    if args.displace > 0.0 or args.displace_translation > 0.0:
+        class _D:                      # the mover reads these four attributes
+            rotation = args.displace
+            translation = args.displace_translation
+            pivot = args.pivot
+            start = args.start
+            max_iterations = args.max_iterations
+            stall_passes = args.stall_passes
+        kick = _complex_mover(spec, bodies, _D, tol)
+        kick_rng = np.random.default_rng([args.seed, 0xD15])
+        for _attempt in range(200):
+            moved, _info = kick(start, kick_rng)
+            if moved is not None:
+                start = moved
+                break
+        else:
+            raise SystemExit(
+                "error: could not find a displaced starting arrangement the "
+                "linker can span; try a smaller --displace")
+        displaced_from = float(energy.score(start.ligand, R=start.R,
+                                            t=start.t).total)
+
+    print()
+    print(f"search           {schedule.describe()}")
+    print(f"runs             {args.runs} independent, seed {args.seed}")
+    print(f"move             up to {args.rotation:g} deg and "
+          f"{args.translation:g} A about the "
+          f"{'protein centroid' if args.pivot == 'protein' else 'warhead'}")
+    print(f"scoring          " + (
+        "one closure per step" if args.conformers <= 1 else
+        f"Boltzmann average over {args.conformers} conformers per step, "
+        f"beta {args.beta:g}"))
+    print(f"acceptance       Metropolis, a step whose linker will not close is "
+          f"rejected outright")
+
+    t0 = time.perf_counter()
+    results = mc.anneal_many(start, scorer, mover, runs=args.runs,
+                             schedule=schedule, seed=args.seed)
+    dt = time.perf_counter() - t0
+    s = mc.summarise(results)
+    best = mc.best_of(results)
+
+    print()
+    if displaced_from is None:
+        print(f"start            {s['start']:.3f} kcal/mol  (the crystal pose)")
+    else:
+        print(f"crystal pose     {crystal_energy:.3f} kcal/mol  (for reference, "
+              f"not where the search began)")
+        print(f"start            {s['start']:.3f} kcal/mol  after a "
+              f"{args.displace:g} deg / {args.displace_translation:g} A "
+              f"displacement")
+    print(f"best overall     {s['best']:.3f} kcal/mol  (run {best.trace[0].run})")
+    print(f"best per run     median {s['best_median']:.3f}, "
+          f"worst {s['best_worst']:.3f} kcal/mol")
+    print(f"final per run    median {s['final_median']:.3f} kcal/mol")
+    print(f"improvement      {s['start'] - s['best']:+.3f} kcal/mol from the start")
+    print(f"acceptance       median {s['acceptance_median']:.1%} of proposed steps")
+    print(f"not closable     median {int(s['closure_failure_median'])} of "
+          f"{int(s['steps'])} steps per run")
+    print(f"time             {dt:.1f} s for "
+          f"{int(s['runs'] * s['steps'])} steps "
+          f"({dt / max(1.0, s['runs'] * s['steps']) * 1000:.1f} ms per step)")
+
+    terms = energy.score(best.best_state.ligand, R=best.best_state.R,
+                         t=best.best_state.t)
+    clash = energy.clashes(best.best_state.ligand, R=best.best_state.R,
+                           t=best.best_state.t, threshold=args.clash_threshold)
+    start_clash = energy.clashes(start.ligand, R=start.R, t=start.t,
+                                 threshold=args.clash_threshold)
+    print()
+    print(f"best structure   intermolecular {terms.intermolecular:.3f}, "
+          f"PROTAC conformational {terms.ligand_conformational:.3f}")
+    print(f"clashing pairs   {clash['total']} at {args.clash_threshold:g} A, "
+          f"from {start_clash['total']} at the start and "
+          f"{crystal_clash['total']} in the crystal pose")
+
+    if args.out:
+        _write_complex(args.out, spec, best.best_state.ligand, bodies["fixed"],
+                       best.best_state.mobile,
+                       [spec.name,
+                        f"layer four: simulated annealing, {args.runs} runs of "
+                        f"{args.steps} steps",
+                        f"energy {terms.total:.3f} kcal/mol "
+                        f"(Villegas et al. 2023 section 2.3)",
+                        (f"start {s['start']:.3f} kcal/mol at the crystal pose"
+                         if displaced_from is None else
+                         f"start {s['start']:.3f} kcal/mol after a "
+                         f"{args.displace:g} deg / {args.displace_translation:g} A "
+                         f"displacement; crystal pose {crystal_energy:.3f}"),
+                        f"chains of {bodies['fixed'].name} = fixed protein; "
+                        f"chain L = linker; "
+                        f"chains of {bodies['mobile'].name} = moved protein"])
+        print(f"wrote            {args.out}")
+
+    if args.csv:
+        with open(args.csv, "w", newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(["run", "step", "temperature", "current", "proposed",
+                        "best", "accepted", "outcome", "rotation_deg",
+                        "translation", "passes", "final_rmsd"])
+            for res in results:
+                for r in res.trace:
+                    w.writerow([r.run, r.step, round(r.temperature, 4),
+                                round(r.current, 4),
+                                "" if r.proposed is None else round(r.proposed, 4),
+                                round(r.best, 4), int(r.accepted), r.outcome,
+                                r.info.get("rotation_deg", ""),
+                                r.info.get("translation", ""),
+                                r.info.get("passes", ""),
+                                r.info.get("final_rmsd", "")])
+        print(f"wrote            {args.csv}")
     return 0
 
 
@@ -750,8 +1524,11 @@ def build_parser():
     m.add_argument("--resname", help="residue name of the ligand, e.g. 759")
     m.add_argument("--resseq", type=int, help="residue number, e.g. 301")
     m.add_argument("--altloc")
-    m.add_argument("--anchors", nargs=3, required=True, metavar="ATOM",
+    m.add_argument("--anchors", nargs=3, metavar="ATOM",
                    help="three atom NAMES from the PDB (your choice)")
+    m.add_argument("--auto-anchors", action="store_true",
+                   help="pick the widest triangle inside a rigid fragment "
+                        "instead; prints what it chose, for you to check")
     m.add_argument("--out", required=True)
     m.add_argument("--root-atom", help="atom at the far end; default is the "
                                        "fragment furthest from the anchors")
@@ -831,7 +1608,38 @@ def build_parser():
     a.add_argument("--fixed-name", default="")
     a.add_argument("--mobile-name", default="")
     a.add_argument("--out", help="default: overwrite the spec")
+    a.add_argument("--cgenff", metavar="FILE.str",
+                   help="record the PROTAC's CGenFF stream file in the spec, so "
+                        "'score' needs no parameter arguments")
+    a.add_argument("--charmm-prm", nargs="*", default=[], metavar="FILE.prm",
+                   help="record the CHARMM parameter files in the spec")
     a.set_defaults(func=cmd_attach)
+
+    def energy_opts(q):
+        """Parameter and energy options shared by score, scan and mc."""
+        q.add_argument("--cgenff", metavar="FILE.str",
+                       help="CGenFF stream file for the PROTAC.  Optional: the "
+                            "spec's own 'parameters' block is used if it has "
+                            "one, then cgenff/<resname>.str beside the program")
+        q.add_argument("--charmm-rtf", nargs="*", default=[], metavar="FILE.rtf",
+                       help="CHARMM topology files, e.g. top_all22_prot.rtf")
+        q.add_argument("--charmm-prm", nargs="*", default=[], metavar="FILE.prm",
+                       help="CHARMM parameter files, e.g. par_all22_prot.prm "
+                            "and par_all36_cgenff.prm.  Without these, OpenMM's "
+                            "charmm36.xml stands in and the run says so")
+        q.add_argument("--fixed-psf", help="CHARMM PSF for the fixed protein")
+        q.add_argument("--mobile-psf", help="CHARMM PSF for the mobile protein")
+        q.add_argument("--fixed-pdb", help="coordinates matching --fixed-psf")
+        q.add_argument("--mobile-pdb", help="coordinates matching --mobile-psf")
+        q.add_argument("--cutoff", type=float, default=8.0,
+                       help="nonbonded cutoff in Angstrom (paper: 8)")
+        q.add_argument("--pair-cap", type=float, default=1000.0,
+                       help="cap per pairwise term in kcal/mol (paper: 1000)")
+        q.add_argument("--ligand-cap", type=float, default=30.0,
+                       help="cap on the PROTAC conformational energy (paper: 30)")
+        q.add_argument("--clash-threshold", type=float, default=2.5,
+                       help="distance below which an atom pair counts as "
+                            "clashing, for the diagnostic only")
 
     def move_opts(q):
         q.add_argument("--spec", required=True)
@@ -859,7 +1667,82 @@ def build_parser():
     sc.add_argument("--csv")
     sc.add_argument("--out-dir", help="write the accepted complexes here")
     sc.add_argument("--max-write", type=int, default=10)
+    sc.add_argument("--score", action="store_true",
+                    help="score every arrangement and report whether the ones "
+                         "lower in energy are the ones that clash less.  No "
+                         "accepting or rejecting: this is the sanity check "
+                         "before the Monte Carlo, not a search")
+    energy_opts(sc)
     sc.set_defaults(func=cmd_scan)
+
+    mcp = sub.add_parser(
+        "mc", help="Monte Carlo with simulated annealing on top of the energy")
+    move_opts(mcp)
+    energy_opts(mcp)
+    mcp.add_argument("--steps", type=int, default=4000,
+                     help="steps per run (paper section 2.3: 4000)")
+    mcp.add_argument("--runs", type=int, default=10,
+                     help="independent runs to aggregate (paper: 10)")
+    mcp.add_argument("--t-start", type=float, default=3000.0,
+                     help="starting temperature (paper: 3000)")
+    mcp.add_argument("--tau", type=float, default=1000.0,
+                     help="cooling time constant (paper: 1000)")
+    mcp.add_argument("--conformers", type=int, default=1,
+                     help="linker conformers per step.  1 scores the closure as "
+                          "it stands; above 1 uses the paper's Boltzmann "
+                          "weighted average, at one closure and one energy call "
+                          "per conformer per step (paper: 100)")
+    mcp.add_argument("--beta", type=float, default=0.5,
+                     help="conjugate parameter for the ensemble average "
+                          "(paper section 2.3: 0.5)")
+    mcp.add_argument("--displace", type=float, default=0.0, metavar="DEG",
+                     help="displace the mobile protein by up to this many "
+                          "degrees before the search starts, so the run has "
+                          "something to recover from rather than beginning at "
+                          "the answer")
+    mcp.add_argument("--displace-translation", type=float, default=0.0,
+                     metavar="ANG",
+                     help="translation component of that initial displacement")
+    mcp.add_argument("--out", help="write the lowest energy complex here")
+    mcp.add_argument("--csv", help="write the full step by step trace here")
+    # move_opts carries layer two's exploratory defaults.  The paper's Monte
+    # Carlo uses smaller steps, so override them here rather than in move_opts,
+    # which 'move' and 'scan' also use.
+    mcp.set_defaults(func=cmd_mc, rotation=10.0, translation=0.5,
+                     start="crystal")
+
+    cg = sub.add_parser("cgenff",
+                        help="build the CGenFF upload file, or check what came back")
+    cg.add_argument("--resname", help="PDB ligand code, e.g. 759")
+    cg.add_argument("--resname-list", nargs="*", metavar="CODE",
+                    help="several ligand codes at once")
+    cg.add_argument("--spec", help="take the residue name, and the atom list to "
+                                   "validate against, from this spec")
+    cg.add_argument("--check", metavar="FILE.str",
+                    help="validate a returned stream file and file it under the "
+                         "residue name")
+    cg.add_argument("--out-dir", help="default: cgenff/ beside the program")
+    cg.set_defaults(func=cmd_cgenff)
+
+    sr = sub.add_parser("score",
+                        help="energy of a ternary complex (Villegas et al. 2023)")
+    sr.add_argument("--spec", required=True,
+                    help="control file with a 'proteins' block (see attach)")
+    energy_opts(sr)
+    sr.add_argument("--ligand-pdb",
+                    help="conformation to score; default is the spec's own")
+    sr.add_argument("--conformers", metavar="FILE.pdb",
+                    help="multi-MODEL PDB from 'sample': score the ensemble and "
+                         "report the Boltzmann weighted average")
+    sr.add_argument("--beta", type=float, default=0.5,
+                    help="conjugate parameter for the ensemble average "
+                         "(paper section 2.3: 0.5)")
+    sr.add_argument("--engine", choices=("numpy", "openmm", "both"),
+                    default="numpy",
+                    help="which implementation to use; 'both' also reports "
+                         "their disagreement and relative speed")
+    sr.add_argument("--csv", help="write the per-term breakdown here")
+    sr.set_defaults(func=cmd_score)
 
     t = sub.add_parser("selftest", help="check the mathematics on a spec")
     t.add_argument("--spec", required=True)
